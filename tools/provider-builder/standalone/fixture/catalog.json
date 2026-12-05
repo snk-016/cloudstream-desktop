@@ -1,0 +1,17 @@
+{
+    "repository": {
+        "name": "CloudStream SDK fixture",
+        "description": "Original provider for local Desktop SDK acceptance"
+    },
+    "providers": [
+        {
+            "internalName": "SdkFixture",
+            "name": "SDK fixture",
+            "sourceDir": ".",
+            "pluginClass": "com.lagradost.sdkfixture.FixturePlugin",
+            "version": 1,
+            "authors": ["CloudStream Desktop contributors"],
+            "tvTypes": ["Movie"]
+        }
+    ]
+}

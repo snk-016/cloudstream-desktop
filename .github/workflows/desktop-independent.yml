@@ -1,0 +1,63 @@
+name: Independent Desktop build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    name: Desktop ${{ matrix.platform }} x64
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux
+            runner: ubuntu-24.04
+          - platform: windows
+            runner: windows-2022
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: '17.0.21+9'
+          architecture: x64
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+
+      - name: Build portable image and run regression tests
+        shell: bash
+        env:
+          GRADLE_USER_HOME: ${{ runner.temp }}/cloudstream-gradle-desktop
+        run: |
+          unset ANDROID_HOME ANDROID_SDK_ROOT
+          ./gradlew --no-daemon --no-build-cache --no-configuration-cache \
+            --max-workers=3 -Pkotlin.compiler.execution.strategy=in-process \
+            verifyDesktop
+          git diff --exit-code -- tools/desktop/locks
+
+      - name: Validate and checksum the portable archive
+        shell: bash
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          image="build/$PLATFORM/desktopApp/compose/binaries/main/app/CloudStream"
+          python tools/desktop/archive.py "$PLATFORM" "$image" "$RUNNER_TEMP/desktop-artifact"
+          (
+            cd "$RUNNER_TEMP/desktop-artifact"
+            sha256sum --check SHA256SUMS
+            printf 'Source revision %s\n' "$GITHUB_SHA" > BUILD.txt
+            java -version >> BUILD.txt 2>&1
+          )

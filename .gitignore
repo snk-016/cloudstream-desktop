@@ -1,0 +1,49 @@
+# Build and IDE state
+.gradle/
+.kotlin/
+build/
+out/
+.idea/
+*.iml
+.classpath
+.project
+.settings/
+
+# Local settings, credentials and runtime sessions
+.env
+.env.*
+local.properties
+*.key
+*.pem
+*.pfx
+*.p12
+*.jks
+*.keystore
+*.session
+*.session.enc
+sessions/
+cs_sessions/
+cs_wv2_*
+
+# Local binaries, provider payloads and validation output
+*.class
+*.jar
+!/gradle/wrapper/gradle-wrapper.jar
+*.cs3
+*.dex
+*.apk
+*.aab
+*.dll
+*.exe
+*.msi
+*.nupkg
+*.zip
+*.tar.gz
+*.log
+__pycache__/
+
+# Locally assembled release and profile exports
+/release/
+repositories.json
+plugins.json
+!tools/provider-builder/**/plugins.json

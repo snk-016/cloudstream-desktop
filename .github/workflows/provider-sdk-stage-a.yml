@@ -1,0 +1,52 @@
+name: Desktop JVM provider SDK
+
+on:
+  workflow_dispatch:
+    inputs:
+      distribute_sdk:
+        description: Export the SDK after checking redistribution approval
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  sdk-and-provider:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: '17.0.21+9'
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+
+      - name: Verify ABI, Maven consumption, provider and reproducibility
+        env:
+          GRADLE_USER_HOME: ${{ runner.temp }}/cloudstream-gradle-sdk
+        run: |
+          unset ANDROID_HOME ANDROID_SDK_ROOT
+          bash tools/provider-sdk/verify-stage.sh "$RUNNER_TEMP/provider-sdk"
+          PYTHONDONTWRITEBYTECODE=1 python3 tools/provider-builder/test_repository_feed_pipeline.py "$RUNNER_TEMP/provider-sdk/a/builder"
+          cp LICENSE "$RUNNER_TEMP/provider-sdk/LICENSE"
+          (cd "$RUNNER_TEMP/provider-sdk/a" && find sdk/repository sdk/kotlin/abi -type f -print0 | sort -z | xargs -0 sha256sum) > "$RUNNER_TEMP/provider-sdk/SDK-SHA256SUMS"
+
+      - if: ${{ inputs.distribute_sdk }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: desktop-provider-sdk
+          retention-days: 7
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/provider-sdk/a/sdk/repository
+            ${{ runner.temp }}/provider-sdk/a/sdk/kotlin/abi
+            ${{ runner.temp }}/provider-sdk/SDK-SHA256SUMS
+            ${{ runner.temp }}/provider-sdk/LICENSE

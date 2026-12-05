@@ -6,6 +6,43 @@ CloudStream Desktop is an unofficial community adaptation of [CloudStream](https
 
 [GitHub Releases](https://github.com/snk-016/cloudstream-desktop/releases) · [Report an issue](https://github.com/snk-016/cloudstream-desktop/issues/new/choose)
 
+## Download and installation
+
+All Windows and Linux packages below include Java 17. Source archives, checksum files, and license bundles are reference downloads. They cannot install the app.
+
+### Windows x64 — Recommended installation
+
+**Setup.exe alone cannot install CloudStream Desktop.** Download **both** files into the **same folder**, keep their original names, and then run Setup.exe.
+
+1. [Download Setup.exe](https://github.com/snk-016/cloudstream-desktop/releases/download/v1.0.0/CloudStream-Desktop-1.0.0-Setup.exe)
+2. [Download the matching Windows x64 MSI](https://github.com/snk-016/cloudstream-desktop/releases/download/v1.0.0/CloudStream-Desktop-1.0.0-windows-x64.msi)
+3. Open Setup.exe. Follow its prerequisite checks, select **Recheck** if you installed a missing runtime, and then select **Install application**. The MSI creates a **CloudStream Desktop (Public)** desktop shortcut and Start Menu group.
+
+The Windows installers are unsigned. Windows may show a publisher or SmartScreen warning. Verify the files against the release [SHA256SUMS](https://github.com/snk-016/cloudstream-desktop/releases/download/v1.0.0/SHA256SUMS) before running them.
+
+### Windows x64 — Direct MSI installation
+
+[Download and run the Windows x64 MSI](https://github.com/snk-016/cloudstream-desktop/releases/download/v1.0.0/CloudStream-Desktop-1.0.0-windows-x64.msi) when the prerequisites are ready. Use Windows 10 build 19044 or later, or Windows 11, on x64. The application needs the Microsoft Visual C++ v14 Redistributable for x64, version 14.40.33810.0 or later. Install it separately if it is missing. [Microsoft Visual C++ Redistributable downloads](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist)
+
+WebView2 Evergreen Runtime and .NET Framework 4.6.2 or later are optional for browser verification. Configure mpv.net, mpv, or VLC separately for external playback. [Microsoft WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/)
+
+### Windows x64 — Portable ZIP
+
+[Download the Windows x64 portable ZIP](https://github.com/snk-016/cloudstream-desktop/releases/download/v1.0.0/CloudStream-Desktop-1.0.0-windows-x64.zip), extract the entire archive, and run `CloudStream Desktop.exe`. The same Windows and Visual C++ requirements apply.
+
+### Linux x64 — Portable archive
+
+[Download the Linux x64 tar.gz](https://github.com/snk-016/cloudstream-desktop/releases/download/v1.0.0/CloudStream-Desktop-1.0.0-linux-x64.tar.gz) and extract it. Use a glibc-based x64 Linux desktop with X11 or XWayland, OpenGL dispatch, Fontconfig, and installed fonts.
+
+```sh
+tar -xzf CloudStream-Desktop-1.0.0-linux-x64.tar.gz
+cd 'CloudStream Desktop'
+./Start-CloudStream-Desktop.sh --check
+./Start-CloudStream-Desktop.sh
+```
+
+[Release assets](https://github.com/snk-016/cloudstream-desktop/releases/tag/v1.0.0) · [Windows notices and packaging source](https://github.com/snk-016/cloudstream-desktop/releases/download/v1.0.0/CloudStream-Desktop-1.0.0-Windows-Notices-and-Source.tar.gz) · [Linux licenses and notices](https://github.com/snk-016/cloudstream-desktop/releases/download/v1.0.0/CloudStream-Desktop-1.0.0-Linux-Licenses.tar.gz) · [Corresponding source and build scripts](https://github.com/snk-016/cloudstream-desktop/releases/download/v1.0.0/CloudStream-Desktop-1.0.0-Corresponding-Source.tar)
+
 ## Screenshots
 
 CloudStream Desktop running on Windows with sample titles and extensions.
@@ -24,37 +61,11 @@ CloudStream Desktop running on Windows with sample titles and extensions.
 - Save titles to your library and manage watch history and downloads. Downloaded media can be played offline when the source supports downloads.
 - Navigate provider and source selectors with the mouse or keyboard. Use the arrows or horizontal scrolling to move through providers and press Enter to select the focused entry.
 
-## Installation and requirements
+## Extensions
 
-[Download Linux x64](https://github.com/snk-016/cloudstream-desktop/releases/download/v1.0.0/CloudStream-Desktop-1.0.0-linux-x64.tar.gz) · [SHA-256 checksums](https://github.com/snk-016/cloudstream-desktop/releases/download/v1.0.0/SHA256SUMS) · [Release notes and source](https://github.com/snk-016/cloudstream-desktop/releases/tag/v1.0.0)
+CloudStream Desktop ships with zero bundled extensions and zero preset repositories. To add the independent 3arabi Desktop repository, open **Extensions → Add Repository** and follow its installation instructions. [3arabi Desktop repository](https://github.com/snk-016/3arabi-desktop) · [Import instructions](https://github.com/snk-016/3arabi-desktop#install)
 
-### Linux x64
-
-Use a glibc-based distribution with X11 or XWayland, OpenGL dispatch, Fontconfig, and installed fonts. The portable archive includes Java 17. Download the archive and `SHA256SUMS` into the same directory.
-
-```sh
-sha256sum --ignore-missing --check SHA256SUMS
-tar -xzf CloudStream-Desktop-1.0.0-linux-x64.tar.gz
-cd 'CloudStream Desktop'
-./Start-CloudStream-Desktop.sh --check
-./Start-CloudStream-Desktop.sh
-```
-
-Installed mpv or VLC can be configured as an external player. Licenses are in the extracted `Third-Party` directory. Corresponding source is available from the release page.
-
-### Windows x64
-
-[Windows MSI](https://github.com/snk-016/cloudstream-desktop/releases/download/v1.0.0/CloudStream-Desktop-1.0.0-windows-x64.msi) · [Matching Setup](https://github.com/snk-016/cloudstream-desktop/releases/download/v1.0.0/CloudStream-Desktop-1.0.0-Setup.exe) · [Portable ZIP](https://github.com/snk-016/cloudstream-desktop/releases/download/v1.0.0/CloudStream-Desktop-1.0.0-windows-x64.zip)
-
-Use Windows 10 build 19044 or later, or Windows 11, on x64. Java 17 is included. Install the [Microsoft Visual C++ v14 Redistributable for x64](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist) if Setup or the app reports it is missing, then use Recheck.
-
-- For installation, put the MSI and matching Setup in the same folder and run Setup. The MSI can also be run directly when prerequisites are ready.
-- For portable use, extract the ZIP and run `CloudStream Desktop.exe`.
-- Use [WebView2 Evergreen](https://developer.microsoft.com/microsoft-edge/webview2/) for browser verification. Configure mpv.net, mpv, or VLC separately for external playback.
-
-The Windows packages are unsigned. [Checksums](https://github.com/snk-016/cloudstream-desktop/releases/download/v1.0.0/SHA256SUMS) · [Windows notices and packaging source](https://github.com/snk-016/cloudstream-desktop/releases/download/v1.0.0/CloudStream-Desktop-1.0.0-Windows-Notices-and-Source.tar.gz)
-
-### TMDB catalog
+## TMDB catalog
 
 Obtain an API key authorized for your use from [TMDB](https://developer.themoviedb.org/docs/getting-started). Set the `CLOUDSTREAM_TMDB_API_KEY` environment variable for the application process and restart the app. The public source and builds omit a shared TMDB key. Your library and extension management remain available before TMDB is configured.
 

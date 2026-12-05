@@ -26,14 +26,25 @@ CloudStream Desktop running on Windows with sample titles and extensions.
 
 ## Installation and requirements
 
-[Version 1.0.0](https://github.com/snk-016/cloudstream-desktop/releases/tag/v1.0.0) includes GitHub source archives. Check the release assets for platform packages and their checksums as they become available.
+[Download Linux x64](https://github.com/snk-016/cloudstream-desktop/releases/download/v1.0.0/CloudStream-Desktop-1.0.0-linux-x64.tar.gz) · [SHA-256 checksums](https://github.com/snk-016/cloudstream-desktop/releases/download/v1.0.0/SHA256SUMS) · [Release notes and source](https://github.com/snk-016/cloudstream-desktop/releases/tag/v1.0.0)
 
-| Platform | Requirements and launch |
-| --- | --- |
-| Windows x64 | Windows 10 build 19044 or later, or Windows 11. When available, keep the MSI and matching Setup companion together and run Setup for prerequisite checks, or run the MSI directly. For portable use, extract the ZIP and run `CloudStream Desktop.exe`. |
-| Linux x64 | A glibc-based distribution with X11 or XWayland, OpenGL dispatch, Fontconfig and system fonts. Extract the portable archive and run `./Start-CloudStream-Desktop.sh`. Use `--check` to inspect local requirements. |
+### Linux x64
 
-Platform packages are built with a bundled Java 17 runtime. On Windows, browser verification uses [WebView2 Evergreen](https://developer.microsoft.com/microsoft-edge/webview2/) and [.NET Framework 4.6.2 or later](https://dotnet.microsoft.com/download/dotnet-framework). The installer companion can check prerequisites. External media players are optional and installed separately.
+Use a glibc-based distribution with X11 or XWayland, OpenGL dispatch, Fontconfig, and installed fonts. The portable archive includes Java 17. Download the archive and `SHA256SUMS` into the same directory.
+
+```sh
+sha256sum --ignore-missing --check SHA256SUMS
+tar -xzf CloudStream-Desktop-1.0.0-linux-x64.tar.gz
+cd 'CloudStream Desktop'
+./Start-CloudStream-Desktop.sh --check
+./Start-CloudStream-Desktop.sh
+```
+
+Installed mpv or VLC can be configured as an external player. Licenses are in the extracted `Third-Party` directory. Corresponding source is available from the release page.
+
+### Windows x64
+
+Build from source on Windows 10 build 19044 or later, or Windows 11. The MSI, Setup companion and portable ZIP are pending runtime redistribution and installer verification. Browser verification uses [WebView2 Evergreen](https://developer.microsoft.com/microsoft-edge/webview2/) and [.NET Framework 4.6.2 or later](https://dotnet.microsoft.com/download/dotnet-framework). mpv.net, mpv and VLC can be installed separately and configured as external players.
 
 ### TMDB catalog
 

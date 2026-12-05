@@ -44,7 +44,15 @@ Installed mpv or VLC can be configured as an external player. Licenses are in th
 
 ### Windows x64
 
-Build from source on Windows 10 build 19044 or later, or Windows 11. The MSI, Setup companion and portable ZIP are pending runtime redistribution and installer verification. Browser verification uses [WebView2 Evergreen](https://developer.microsoft.com/microsoft-edge/webview2/) and [.NET Framework 4.6.2 or later](https://dotnet.microsoft.com/download/dotnet-framework). mpv.net, mpv and VLC can be installed separately and configured as external players.
+[Windows MSI](https://github.com/snk-016/cloudstream-desktop/releases/download/v1.0.0/CloudStream-Desktop-1.0.0-windows-x64.msi) · [Matching Setup](https://github.com/snk-016/cloudstream-desktop/releases/download/v1.0.0/CloudStream-Desktop-1.0.0-Setup.exe) · [Portable ZIP](https://github.com/snk-016/cloudstream-desktop/releases/download/v1.0.0/CloudStream-Desktop-1.0.0-windows-x64.zip)
+
+Use Windows 10 build 19044 or later, or Windows 11, on x64. Java 17 is included. Install the [Microsoft Visual C++ v14 Redistributable for x64](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist) if Setup or the app reports it is missing, then use Recheck.
+
+- For installation, put the MSI and matching Setup in the same folder and run Setup. The MSI can also be run directly when prerequisites are ready.
+- For portable use, extract the ZIP and run `CloudStream Desktop.exe`.
+- Use [WebView2 Evergreen](https://developer.microsoft.com/microsoft-edge/webview2/) for browser verification. Configure mpv.net, mpv, or VLC separately for external playback.
+
+The Windows packages are unsigned. [Checksums](https://github.com/snk-016/cloudstream-desktop/releases/download/v1.0.0/SHA256SUMS) · [Windows notices and packaging source](https://github.com/snk-016/cloudstream-desktop/releases/download/v1.0.0/CloudStream-Desktop-1.0.0-Windows-Notices-and-Source.tar.gz)
 
 ### TMDB catalog
 

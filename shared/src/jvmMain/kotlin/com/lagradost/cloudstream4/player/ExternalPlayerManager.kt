@@ -1,11 +1,5 @@
 package com.lagradost.cloudstream4.player
 
-import com.lagradost.cloudstream3.plugins.ManagedDashManifest
-import java.io.Closeable
-import java.io.IOException
-import java.util.concurrent.atomic.AtomicReference
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.ensureActive
 import android.webkit.CookieManager
 import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.network.WindowsWebViewSessionResolver
@@ -65,8 +59,8 @@ interface IExternalPlayerLauncher {
  * subtitle downloading, sensitive header redaction, and process lifecycle monitoring.
  */
 class ExternalPlayerManager(
-    private val preferenceStore: JsonPreferenceStore,
-    private val libraryManager: DesktopLibraryManager? = null,
+    internal val preferenceStore: JsonPreferenceStore,
+    internal val libraryManager: DesktopLibraryManager? = null,
     private val scope: CoroutineScope = CoroutineScope(Dispatchers.Default),
     private val json: Json = Json {
         ignoreUnknownKeys = true
@@ -95,19 +89,21 @@ class ExternalPlayerManager(
     private var currentActiveSubtitleFile: File? = null
 
     private val sessionCounter = AtomicLong(0L)
+    internal fun beginInternal(): Long {
+        check(!closed.get())
+        return sessionCounter.incrementAndGet()
+    }
+
     val currentSessionId: Long get() = sessionCounter.get()
     internal var currentIpcClient: IMpvIpcClient? = null
     private val ipcLock = Any()
 
     internal var openRelay: (String, Map<String, String>, (String) -> String) -> ProgressivePlaybackRelay =
         { url, headers, cookies -> ProgressivePlaybackRelay.open(url, headers, cookies) }
-    internal var openHlsRelay: (String, Map<String, String>) -> ProgressivePlaybackRelay =
-        { url, headers -> ProgressivePlaybackRelay.openHls(url, headers) }
+    internal var openSubtitleRelay: (String, Map<String, String>, (String) -> String) -> ProgressivePlaybackRelay =
+        { url, headers, cookies -> ProgressivePlaybackRelay.open(url, headers, cookies, subtitle = true) }
     private val closed = AtomicBoolean()
-    private val relaySessions = ConcurrentHashMap<Process, Closeable>()
-    private val dashLock = Any()
-    private var dashEpoch = 0L
-    internal var openDashManifest: (String) -> DashManifestSession = { DashManifestSession(it) }
+    private val relaySessions = ConcurrentHashMap<Process, ProgressivePlaybackRelay>()
 
     init {
         val savedRaw = preferenceStore.getString(ExternalPlayerConfig.PREF_KEY, "").get()
@@ -202,80 +198,37 @@ class ExternalPlayerManager(
      */
     override suspend fun launch(item: MediaItem): ExternalPlayerLaunchResult = launch(item, null)
 
-    suspend fun launch(item: MediaItem, format: ExtractorLinkType?): ExternalPlayerLaunchResult {
-        val owned = AtomicReference<Process?>()
-        val epoch = synchronized(dashLock) {
-            if (ManagedDashManifest.isTicket(item.url)) ++dashEpoch else dashEpoch
-        }
-        try {
-            return launchOnIo(item, format, epoch, owned)
-        } catch (cancelled: CancellationException) {
-            if (ManagedDashManifest.isTicket(item.url)) ManagedDashManifest.discard(item.url)
-            owned.get()?.let { process ->
-                relaySessions.remove(process)?.close()
-                process.destroy()
-            }
-            throw cancelled
-        }
-    }
-
-    private suspend fun launchOnIo(
-        item: MediaItem,
-        format: ExtractorLinkType?,
-        epoch: Long,
-        ownedDashProcess: AtomicReference<Process?>,
-    ): ExternalPlayerLaunchResult = withContext(Dispatchers.IO) {
+    suspend fun launch(item: MediaItem, format: ExtractorLinkType?): ExternalPlayerLaunchResult = withContext(Dispatchers.IO) {
+        _state.value = ExternalPlayerLaunchState.PREPARING
         val currentCfg = config.value
+
         val type = currentCfg.playerType
         if (closed.get()) return@withContext ExternalPlayerLaunchResult.Error(type, "Playback manager is closed.")
-        val ticket = ManagedDashManifest.isTicket(item.url)
-        if (ticket) {
-            synchronized(dashLock) {
-                if (dashEpoch != epoch) {
-                    ManagedDashManifest.discard(item.url)
-                    return@withContext ExternalPlayerLaunchResult.Error(type, "DASH playback was superseded or stopped.")
-                }
-                _state.value = ExternalPlayerLaunchState.PREPARING
-            }
-        } else _state.value = ExternalPlayerLaunchState.PREPARING
-        val destination = if (ticket) null else parseValidHttpDestination(item.url)
-        val leaf = destination?.normalizedUrl?.substringBefore('?')?.lowercase().orEmpty()
-        val hls = format == ExtractorLinkType.M3U8 || leaf.endsWith(".m3u8") || leaf.endsWith(".m3u")
-        val dash = ticket || format == ExtractorLinkType.DASH || leaf.endsWith(".mpd")
-        if (ticket && type !in setOf(ExternalPlayerType.MPV_NET, ExternalPlayerType.MPV_ORIGINAL, ExternalPlayerType.VLC)) {
-            _state.value = ExternalPlayerLaunchState.ERROR
-            return@withContext ExternalPlayerLaunchResult.Error(type, "Choose mpv.net, mpv or VLC for this DASH source.")
-        }
-        val origin = if (currentCfg.passHttpHeaders && (format == ExtractorLinkType.VIDEO || hls || dash)) {
+        val origin = if (currentCfg.passHttpHeaders && format == ExtractorLinkType.VIDEO) {
             try {
                 ProgressivePlaybackRelay.playbackOrigin(item.headers)
             } catch (_: IllegalArgumentException) {
                 _state.value = ExternalPlayerLaunchState.ERROR
-                return@withContext ExternalPlayerLaunchResult.Error(type,
-                    if (hls || dash) "Invalid playback Origin header." else "Invalid Origin header for progressive playback.")
+                return@withContext ExternalPlayerLaunchResult.Error(type, "Invalid Origin header for progressive playback.")
             }
         } else null
         val authorization = item.header("Authorization")
+        val destination = parseValidHttpDestination(item.url)
         val session = if (currentCfg.passHttpHeaders && destination != null)
             WindowsWebViewSessionResolver.getCachedSession(destination.asciiHost) else null
-        val jar = CookieManager.getInstance()
         val structured = if (currentCfg.passHttpHeaders && destination != null)
-            jar.snapshotForPlayback(destination.asciiHost) else { _: String -> null }
+            CookieManager.getInstance().snapshotForPlayback(destination.asciiHost) else { _: String -> null }
         val explicit = if (currentCfg.passHttpHeaders) explicitPlaybackCookies(item) else linkedMapOf()
         val initialCookie = destination?.let { composeCookies(explicit, structured(it.normalizedUrl)) }.orEmpty()
-        val adaptiveSession = currentCfg.passHttpHeaders && (hls || dash) && destination != null &&
-            (jar.hasPlaybackCookies(destination.asciiHost) || !item.header("Cookie").isNullOrBlank())
         val requiresRelay = currentCfg.passHttpHeaders && (origin != null || initialCookie.isNotEmpty() ||
-            !authorization.isNullOrBlank() || explicit.isNotEmpty() || adaptiveSession)
-        val supportedHls = hls && !dash && destination?.scheme == "https" &&
-            type in setOf(ExternalPlayerType.MPV_NET, ExternalPlayerType.MPV_ORIGINAL) &&
-            item.header("Cookie").isNullOrBlank() && authorization.isNullOrBlank()
+            !authorization.isNullOrBlank() || explicit.isNotEmpty())
         if (requiresRelay && (destination == null || type == ExternalPlayerType.CUSTOM || type == ExternalPlayerType.SYSTEM_DEFAULT ||
-                if (hls || dash) !supportedHls else format != null && format != ExtractorLinkType.VIDEO)
+                format != null && format != ExtractorLinkType.VIDEO ||
+                ProgressivePlaybackRelay.isAdaptivePath(item.url))
         ) {
             _state.value = ExternalPlayerLaunchState.ERROR
             return@withContext ExternalPlayerLaunchResult.Error(
-                type, "Secure external streaming requires a supported progressive media source or clear HTTPS HLS with managed cookies."
+                type, "Secure external streaming requires a supported progressive media source."
             )
         }
 
@@ -314,7 +267,7 @@ class ExternalPlayerManager(
 
         // Optional subtitle downloading
         var localSubtitlePath: String? = null
-        if (!(requiresRelay && hls) && currentCfg.downloadSubtitles && item.subtitles.isNotEmpty()) {
+        if (currentCfg.downloadSubtitles && item.subtitles.isNotEmpty()) {
             localSubtitlePath = prepareSubtitle(item)
         }
 
@@ -326,8 +279,7 @@ class ExternalPlayerManager(
         }
 
         var relay: ProgressivePlaybackRelay? = null
-        var manifest: DashManifestSession? = null
-        if (!ticket) _state.value = ExternalPlayerLaunchState.LAUNCHING
+        _state.value = ExternalPlayerLaunchState.LAUNCHING
         return@withContext try {
             if (requiresRelay && destination != null) {
                 val upstreamHeaders = mapOf(
@@ -336,27 +288,13 @@ class ExternalPlayerManager(
                     "User-Agent" to (item.header("User-Agent") ?: session?.userAgent),
                     "Referer" to item.header("Referer")
                 ).mapNotNull { (name, value) -> value?.takeIf { it.isNotBlank() }?.let { name to it } }.toMap()
-                relay = if (hls) openHlsRelay(item.url, upstreamHeaders)
-                    else openRelay(item.url, upstreamHeaders) { url -> composeCookies(explicit, structured(url)) }
+                relay = openRelay(item.url, upstreamHeaders) { url -> composeCookies(explicit, structured(url)) }
             }
-            if (ticket) {
-                val xml = ManagedDashManifest.take(item.url) ?: run {
-                    _state.value = ExternalPlayerLaunchState.ERROR
-                    return@withContext ExternalPlayerLaunchResult.Error(type, "DASH source expired or was already used. Reload the sources.")
-                }
-                currentCoroutineContext().ensureActive()
-                synchronized(dashLock) {
-                    check(dashEpoch == epoch && !closed.get())
-                    _state.value = ExternalPlayerLaunchState.LAUNCHING
-                }
-                manifest = openDashManifest(xml)
-            }
-            val playback = relay?.let { item.copy(url = it.url, headers = emptyMap(), title = null) }
-                ?: manifest?.let { item.copy(url = it.url) } ?: item
+            val playback = relay?.let { item.copy(url = it.url, headers = emptyMap(), title = null) } ?: item
             val playerConfig = if (relay != null) currentCfg.copy(passHttpHeaders = false) else currentCfg
             val baseTokens = buildExecutionTokens(executableFile, playerConfig, playback, localSubtitlePath, ipcTarget,
                 substituteProviderHeaders = relay == null)
-            val commandTokens = if (relay == null && manifest == null) baseTokens else when (type) {
+            val commandTokens = if (relay == null) baseTokens else when (type) {
                 ExternalPlayerType.MPV_NET ->
                     baseTokens.take(1) + listOf("--process-instance=multi", "--no-ytdl") +
                         baseTokens.drop(1).filterNot { it.startsWith("--process-instance=") || it == "--ytdl" || it.startsWith("--ytdl=") }
@@ -367,7 +305,7 @@ class ExternalPlayerManager(
                     baseTokens.take(1) + "--no-one-instance" + baseTokens.drop(1).filterNot { it == "--one-instance" }
                 else -> baseTokens
             }
-            if (relay == null && manifest == null) {
+            if (relay == null) {
                 val logTokens = commandTokens.map { it.replace(item.url, "[media URL]") }
                 println(sanitizeCommandForLogging(executableFile.name, logTokens, item.headers))
             } else {
@@ -381,59 +319,28 @@ class ExternalPlayerManager(
                 }
                 builder.environment()["NO_PROXY"] = "127.0.0.1"
                 builder.environment()["no_proxy"] = "127.0.0.1"
-            } else if (manifest != null) {
-                val environment = builder.environment()
-                val bypass = listOfNotNull(environment["no_proxy"], environment["NO_PROXY"], "127.0.0.1")
-                    .filter(String::isNotBlank).distinct().joinToString(",")
-                environment["NO_PROXY"] = bypass
-                environment["no_proxy"] = bypass
             }
-            val process = if (manifest != null) {
-                currentCoroutineContext().ensureActive()
-                synchronized(dashLock) {
-                    check(dashEpoch == epoch && !closed.get())
-                    builder.start().also(ownedDashProcess::set)
-                }
-            } else builder.start()
-            val track = { resource: Closeable ->
-                relaySessions[process] = resource
+            val process = builder.start()
+            relay?.let { activeRelay ->
+                relaySessions[process] = activeRelay
                 process.onExit().thenRun { relaySessions.remove(process)?.close() }
-            }
-            val sessionId = if (manifest != null) {
-                synchronized(dashLock) {
-                    if (closed.get() || dashEpoch != epoch || !process.isAlive) {
-                        process.destroy()
-                        throw IllegalStateException("DASH playback was superseded or stopped")
-                    }
-                    relaySessions.entries.filter { it.value is DashManifestSession }.forEach { (owner, _) ->
-                        relaySessions.remove(owner)?.close()
-                        owner.destroy()
-                    }
-                    track(manifest)
-                    _currentProcess = process
-                    _state.value = ExternalPlayerLaunchState.LAUNCHED
-                    _currentIpcProgress.value = null
-                    sessionCounter.incrementAndGet()
+                if (closed.get()) {
+                    relaySessions.remove(process)?.close()
+                    process.destroy()
+                    throw IllegalStateException("Playback manager is closed")
                 }
-            } else {
-                relay?.let { resource ->
-                    track(resource)
-                    if (closed.get()) {
-                        relaySessions.remove(process)?.close()
-                        process.destroy()
-                        throw IllegalStateException("Playback manager is closed")
-                    }
-                }
-                _currentProcess = process
-                _state.value = ExternalPlayerLaunchState.LAUNCHED
-                _currentIpcProgress.value = null
-                sessionCounter.incrementAndGet()
             }
+
+            _currentProcess = process
+            _state.value = ExternalPlayerLaunchState.LAUNCHED
+
+            val sessionId = sessionCounter.incrementAndGet()
+            _currentIpcProgress.value = null
 
             // Asynchronously launch IPC session if supported
             if (ipcTarget != null) {
                 scope.launch(Dispatchers.IO) {
-                    startIpcSession(sessionId, ipcTarget, item, useMpvNetFullscreenBinding = type == ExternalPlayerType.MPV_NET)
+                    startIpcSession(sessionId, ipcTarget, item)
                 }
             }
 
@@ -463,19 +370,13 @@ class ExternalPlayerManager(
             )
         } catch (t: Throwable) {
             relay?.close()
-            manifest?.close()
             if (t is CancellationException) throw t
-            if (ticket) {
-                synchronized(dashLock) {
-                    if (epoch == dashEpoch && !closed.get()) _state.value = ExternalPlayerLaunchState.ERROR
-                }
-            } else _state.value = ExternalPlayerLaunchState.ERROR
+            _state.value = ExternalPlayerLaunchState.ERROR
             ExternalPlayerLaunchResult.Error(
                 playerType = currentCfg.playerType,
-                message = if (ticket) "Managed DASH playback could not start."
-                    else if (requiresRelay) "Secure playback could not start."
+                message = if (requiresRelay) "Secure playback could not start."
                     else "Failed to launch ${executableFile.name}: ${t.message}",
-                cause = t.takeUnless { requiresRelay || ticket }
+                cause = t.takeUnless { requiresRelay }
             )
         }
     }
@@ -747,12 +648,7 @@ class ExternalPlayerManager(
         }
     }
 
-    internal suspend fun startIpcSession(
-        sessionId: Long,
-        pipeTarget: String,
-        item: MediaItem,
-        useMpvNetFullscreenBinding: Boolean = false,
-    ) {
+    internal suspend fun startIpcSession(sessionId: Long, pipeTarget: String, item: MediaItem) {
         val transport = transportFactory()
         val client = MpvIpcClient(transport = transport, scope = CoroutineScope(Dispatchers.IO))
 
@@ -774,32 +670,14 @@ class ExternalPlayerManager(
 
         var lastPersistedPositionMs = 0L
         val minUpdateIntervalMs = 10_000L
-        var fullscreenScript: File? = null
 
         try {
-            if (useMpvNetFullscreenBinding) {
-                try {
-                    val resource = ExternalPlayerManager::class.java.getResourceAsStream("/player/mpvnet-fullscreen.lua")
-                        ?: throw IOException("Fullscreen binding resource missing")
-                    resource.use { input ->
-                        val script = File.createTempFile("cloudstream-mpvnet-fullscreen-", ".lua")
-                        fullscreenScript = script
-                        script.outputStream().use { input.copyTo(it) }
-                        if (!client.sendCommand(listOf("load-script", script.absolutePath)).isSuccess) {
-                            println("[ExternalPlayerManager] mpv.net fullscreen binding was not loaded.")
-                        }
-                    }
-                } catch (_: IOException) {
-                    println("[ExternalPlayerManager] mpv.net fullscreen binding could not be staged.")
-                } catch (_: SecurityException) {
-                    println("[ExternalPlayerManager] mpv.net fullscreen binding could not be staged.")
-                }
-            }
             while (client.state.value == MpvIpcConnectionState.CONNECTED && sessionId == sessionCounter.get()) {
                 delay(1500L)
                 if (sessionId != sessionCounter.get()) break
 
                 val progress = client.pollPlaybackProgress()
+                if (sessionId != sessionCounter.get()) break
                 if (progress == null) continue
 
                 val posMs = progress.toPositionMillis() ?: continue
@@ -813,14 +691,8 @@ class ExternalPlayerManager(
 
                 if (shouldPersist && item.mediaId != null && libraryManager != null) {
                     lastPersistedPositionMs = posMs
-                    libraryManager.updatePlaybackProgress(
-                        mediaId = item.mediaId,
-                        positionMillis = posMs,
-                        durationMillis = durMs
-                    )
-                    if (isCompleted && item.episodeKey != null) {
-                        libraryManager.setEpisodeWatched(item.mediaId, item.episodeKey, true)
-                    }
+                    if (durMs != null) libraryManager.recordPlayback(item.mediaId, item.episodeKey, posMs,
+                        durMs, item.libraryItem) { sessionId == sessionCounter.get() }
                 }
 
                 onProgressUpdate?.invoke(item, progress)
@@ -835,14 +707,8 @@ class ExternalPlayerManager(
                 val finalPos = finalProgress?.toPositionMillis()
                 val finalDur = finalProgress?.toDurationMillis()
                 if (finalPos != null && finalPos > 0L && item.mediaId != null && libraryManager != null) {
-                    libraryManager.updatePlaybackProgress(
-                        mediaId = item.mediaId,
-                        positionMillis = finalPos,
-                        durationMillis = finalDur
-                    )
-                    if (finalProgress.isEffectivelyCompleted() && item.episodeKey != null) {
-                        libraryManager.setEpisodeWatched(item.mediaId, item.episodeKey, true)
-                    }
+                    if (finalDur != null) libraryManager.recordPlayback(item.mediaId, item.episodeKey, finalPos,
+                        finalDur, item.libraryItem) { sessionId == sessionCounter.get() }
                 }
             } catch (_: Throwable) {}
 
@@ -852,7 +718,6 @@ class ExternalPlayerManager(
                 }
             }
             client.close()
-            fullscreenScript?.delete()
         }
     }
 
@@ -1036,7 +901,7 @@ class ExternalPlayerManager(
     private fun MediaItem.header(name: String): String? =
         headers.entries.firstOrNull { it.key.equals(name, ignoreCase = true) }?.value
 
-    private fun explicitPlaybackCookies(item: MediaItem): LinkedHashMap<String, String> {
+    internal fun explicitPlaybackCookies(item: MediaItem): LinkedHashMap<String, String> {
         val explicitCookies = linkedMapOf<String, String>()
         for ((key, value) in item.headers) {
             if (!key.equals("cookie", ignoreCase = true) || value.isBlank()) continue
@@ -1046,7 +911,7 @@ class ExternalPlayerManager(
         return explicitCookies
     }
 
-    private fun composeCookies(explicitCookies: Map<String, String>, rawStructured: String?): String {
+    internal fun composeCookies(explicitCookies: Map<String, String>, rawStructured: String?): String {
         val structuredCookies = if (!rawStructured.isNullOrBlank()) {
             parseCookiePairs(rawStructured) ?: linkedMapOf()
         } else {
@@ -1138,14 +1003,6 @@ class ExternalPlayerManager(
     }
 
     override fun stop() {
-        val proc = synchronized(dashLock) {
-            dashEpoch++
-            relaySessions.entries.filter { it.value is DashManifestSession }.forEach { (process, _) ->
-                relaySessions.remove(process)?.close()
-                process.destroy()
-            }
-            _currentProcess
-        }
         sessionCounter.incrementAndGet()
         synchronized(ipcLock) {
             try { currentIpcClient?.stop() } catch (_: Throwable) {}
@@ -1153,6 +1010,7 @@ class ExternalPlayerManager(
         }
         currentActiveSubtitleFile?.let { subtitleCacheManager.markInactive(it) }
         currentActiveSubtitleFile = null
+        val proc = _currentProcess
         if (proc != null) relaySessions.remove(proc)?.close()
         if (proc != null && proc.isAlive) {
             try {
@@ -1170,7 +1028,6 @@ class ExternalPlayerManager(
 
     fun close() {
         closed.set(true)
-        ManagedDashManifest.discardPending()
         stop()
         relaySessions.forEach { (process, relay) ->
             relay.close()

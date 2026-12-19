@@ -16,6 +16,13 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class ProviderTitleMatcherTest {
+    @Test fun excludesExcerptButAllowsAnActualSequel() {
+        for (extra in listOf("Movie Clip","Part 1","Trailer","مقطع")) {
+            assertNull(ProviderTitleMatcher.calculateMatchScore("Sintel", 2010, TvType.Movie, mockMovie("Sintel $extra")))
+        }
+        assertNotNull(ProviderTitleMatcher.calculateMatchScore("Dune Part 2", 2024, TvType.Movie, mockMovie("Dune Part 2")))
+    }
+
 
     private fun mockMovie(
         name: String,

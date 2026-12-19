@@ -100,19 +100,37 @@ object ProviderTitleMatcher {
         return true
     }
 
+    private val excerpt = Regex("""(?i)(?:^|[^\p{L}\p{N}])(?:trailer|teaser|clip|scene|recap|preview|part\s*\d+|فيلم قصير|مشهد|مقطع|إعلان|اعلان|ملخص|الجزء\s*\d+)(?![\p{L}\p{N}])""")
+
+    // SearchResponse has no runtime. Compare only after the selected provider has loaded.
+    fun likelyExcerpt(expectedMinutes: Int?, actualMinutes: Int?): Boolean =
+        expectedMinutes != null && expectedMinutes >= 40 && actualMinutes != null &&
+            actualMinutes > 0 && actualMinutes < expectedMinutes / 2
+
     fun calculateMatchScore(
         targetTitle: String,
         targetYear: Int?,
         targetType: TvType?,
         candidate: SearchResponse
     ): Float? {
+        if (targetType == TvType.Movie || targetType == TvType.AnimeMovie) {
+            // Preserve full titles such as "Part 2" while rejecting unrelated excerpts.
+            if (excerpt.findAll(candidate.name).any {
+                    !targetTitle.contains(it.value.trim(), ignoreCase = true)
+                }) return null
+        }
         // 1. Type compatibility validation
         if (!isTypeCompatible(targetType, candidate.type)) {
             return null
         }
 
         // 2. Year validation (year difference > 1 indicates a different movie/reboot)
-        val candMovieYear = (candidate as? MovieSearchResponse)?.year
+        val candMovieYear = when (candidate) {
+            is MovieSearchResponse -> candidate.year
+            is com.lagradost.cloudstream3.AnimeSearchResponse -> candidate.year
+            is com.lagradost.cloudstream3.TvSeriesSearchResponse -> candidate.year
+            else -> null
+        }
         val candidateYear = candMovieYear ?: extractYear(candidate.name)
         if (targetYear != null && candidateYear != null) {
             val yearDiff = abs(targetYear - candidateYear)
@@ -184,7 +202,11 @@ object ProviderTitleMatcher {
         var maxScore = 0.0f
 
         for (cand in candidates) {
-            val score = calculateMatchScore(targetTitle, targetYear, targetType, cand) ?: continue
+            val primary = calculateMatchScore(targetTitle, targetYear, targetType, cand)
+            val alias = (cand as? com.lagradost.cloudstream3.AnimeSearchResponse)?.otherName
+            val score = primary ?: if (!alias.isNullOrBlank() && cand is com.lagradost.cloudstream3.AnimeSearchResponse)
+                calculateMatchScore(targetTitle, targetYear, targetType, cand.copy(name = alias)) ?: continue
+            else continue
             if (score >= minConfidence && score > maxScore) {
                 maxScore = score
                 val year = (cand as? MovieSearchResponse)?.year ?: extractYear(cand.name)

@@ -3,7 +3,6 @@ package com.lagradost.cloudstream4.ui.settings
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -23,6 +22,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -48,12 +49,8 @@ import androidx.compose.ui.unit.sp
 import com.lagradost.cloudstream4.AppSettings
 import com.lagradost.cloudstream4.downloader.DesktopDownloadDirectoryManager
 import com.lagradost.cloudstream4.downloader.FolderValidationResult
-import com.lagradost.cloudstream4.generated.resources.Res
-import com.lagradost.cloudstream4.generated.resources.tmdb_logo
-import com.lagradost.cloudstream4.player.ExternalPlayerLaunchResult
 import com.lagradost.cloudstream4.player.ExternalPlayerManager
 import com.lagradost.cloudstream4.player.ExternalPlayerType
-import com.lagradost.cloudstream4.player.MediaItem
 import com.lagradost.cloudstream4.rememberAppSettings
 import com.lagradost.cloudstream4.storage.BackupResult
 import com.lagradost.cloudstream4.storage.DesktopBackupManager
@@ -71,7 +68,6 @@ import com.mihon.common.preference.PreferenceData
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import org.jetbrains.compose.resources.painterResource
 import java.awt.Desktop
 import java.io.File
 import java.net.URI
@@ -84,6 +80,7 @@ enum class SettingsCategory(val title: String, val subtitle: String) {
     PLAYER("Player", "Default player, subtitles, and playback automation"),
     DOWNLOADS("Downloads & Storage", "Storage folders, concurrency limits, and system paths"),
     APPEARANCE("UI & Appearance", "Themes, accent colors, and media details presentation"),
+    TMDB("TMDB", "Discovery catalog and personal API key"),
     PROVIDERS("Providers & Network", "DNS over HTTPS, proxy bypass, and content filters"),
     BACKUP_INFO("Backup & About", "Export/restore configuration and community links")
 }
@@ -94,12 +91,16 @@ enum class SettingsCategory(val title: String, val subtitle: String) {
  */
 @Composable
 fun SettingsScreen(
+    tmdb: com.lagradost.cloudstream3.network.TmdbAccess,
+    openTmdb: Boolean,
+    testPlayback: (java.io.File) -> Unit,
+    checkUpdates: () -> Unit,
     externalPlayerManager: ExternalPlayerManager,
     downloadDirectoryManager: DesktopDownloadDirectoryManager? = null,
     appSettings: AppSettings = rememberAppSettings(),
     modifier: Modifier = Modifier,
 ) {
-    var selectedCategory by remember { mutableStateOf(SettingsCategory.PLAYER) }
+    var selectedCategory by remember(openTmdb) { mutableStateOf(if (openTmdb) SettingsCategory.TMDB else SettingsCategory.PLAYER) }
 
     Column(
         modifier = modifier
@@ -108,26 +109,32 @@ fun SettingsScreen(
             .padding(horizontal = 28.dp, vertical = 20.dp)
     ) {
         // Section Header
-        Column {
-            Text(
-                text = "Settings & Configuration",
-                fontSize = 22.sp,
-                fontWeight = FontWeight.Bold,
-                color = Color.White
-            )
-            Spacer(modifier = Modifier.height(4.dp))
-            Text(
-                text = selectedCategory.subtitle,
-                fontSize = 13.sp,
-                color = CsColors.grayTextColor
-            )
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Column {
+                Text(
+                    text = "Settings & Configuration",
+                    fontSize = 22.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = Color.White
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = selectedCategory.subtitle,
+                    fontSize = 13.sp,
+                    color = CsColors.grayTextColor
+                )
+            }
+
+            androidx.compose.material3.TextButton(onClick = checkUpdates) {
+                Text("Check for Updates  ·  ${com.lagradost.cloudstream4.update.DesktopIdentity.version}", color = Color.White)
+            }
         }
 
         Spacer(modifier = Modifier.height(16.dp))
 
         // Category Navigation Chips
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             SettingsCategory.entries.forEach { category ->
@@ -150,6 +157,7 @@ fun SettingsScreen(
             when (selectedCategory) {
                 SettingsCategory.PLAYER -> {
                     playerCategoryItems(
+                        testPlayback,
                         externalPlayerManager = externalPlayerManager,
                         appSettings = appSettings
                     )
@@ -163,10 +171,14 @@ fun SettingsScreen(
                 SettingsCategory.APPEARANCE -> {
                     appearanceCategoryItems(appSettings = appSettings)
                 }
+                SettingsCategory.TMDB -> item {
+                    SettingsCard("The Movie Database") { TmdbSettings(tmdb) }
+                }
                 SettingsCategory.PROVIDERS -> {
                     providersCategoryItems(appSettings = appSettings)
                 }
                 SettingsCategory.BACKUP_INFO -> {
+                    item { SettingsCard("Catalog credits") { TmdbCredits() } }
                     backupAndAboutCategoryItems()
                 }
             }
@@ -179,6 +191,7 @@ fun SettingsScreen(
 // ==========================================
 
 private fun androidx.compose.foundation.lazy.LazyListScope.playerCategoryItems(
+    testPlayback: (java.io.File) -> Unit,
     externalPlayerManager: ExternalPlayerManager,
     appSettings: AppSettings
 ) {
@@ -192,20 +205,28 @@ private fun androidx.compose.foundation.lazy.LazyListScope.playerCategoryItems(
         var testResultText by remember { mutableStateOf<String?>(null) }
 
         SettingsCard(
-            title = "Default External Video Player",
+            title = "Default Video Player",
             subtitle = "Select which desktop player opens when starting video playback",
-            badgeText = currentConfig.playerType.displayName
+            badgeText = currentConfig.playbackLabel
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (System.getProperty("os.name").startsWith("Windows")) {
+                    TvRadioRow(
+                        title = "Internal player",
+                        isSelected = currentConfig.useInternal,
+                        badgeText = "EXPERIMENTAL",
+                        onClick = { externalPlayerManager.updateConfig(currentConfig.copy(internalWindows = true)) }
+                    )
+                }
                 ExternalPlayerType.entries.forEach { playerType ->
-                    val isSelected = currentConfig.playerType == playerType
+                    val isSelected = !currentConfig.useInternal && currentConfig.playerType == playerType
                     TvRadioRow(
                         title = playerType.displayName,
                         isSelected = isSelected,
                         badgeText = if (playerType == ExternalPlayerType.MPV_NET || playerType == ExternalPlayerType.MPV_ORIGINAL) "RECOMMENDED" else null,
                         onClick = {
                             externalPlayerManager.updateConfig(
-                                currentConfig.copy(playerType = playerType)
+                                currentConfig.copy(playerType = playerType, internalWindows = false)
                             )
                         }
                     )
@@ -352,15 +373,21 @@ private fun androidx.compose.foundation.lazy.LazyListScope.playerCategoryItems(
                     isPrimary = true,
                     onClick = {
                         scope.launch {
-                            testResultText = "Launching ${currentConfig.playerType.displayName}..."
-                            val testItem = MediaItem(
-                                url = "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4",
-                                title = "CloudStream Desktop Test Playback"
-                            )
-                            val result = externalPlayerManager.launch(testItem)
-                            testResultText = when (result) {
-                                is ExternalPlayerLaunchResult.Success -> "Player launched successfully (${result.message})"
-                                is ExternalPlayerLaunchResult.Error -> "Failed to launch: ${result.message}"
+                            testResultText = "Preparing test clip…"
+                            try {
+                                val clip = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                    java.io.File.createTempFile("cs-check-", ".mp4").apply {
+                                        deleteOnExit()
+                                        checkNotNull(ExternalPlayerManager::class.java.getResourceAsStream("/player-check.mp4"))
+                                            .use { input -> outputStream().use { input.copyTo(it) } }
+                                    }
+                                }
+                                testResultText = null
+                                testPlayback(clip)
+                            } catch (e: kotlinx.coroutines.CancellationException) {
+                                throw e
+                            } catch (_: Exception) {
+                                testResultText = "Test media unavailable"
                             }
                         }
                     }
@@ -370,7 +397,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.playerCategoryItems(
                     Text(
                         text = feedback,
                         fontSize = 12.sp,
-                        color = if (feedback.contains("successfully")) CsColors.statusReadyGreen else CsColors.colorOngoing,
+                        color = Color.White,
                         fontWeight = FontWeight.Medium
                     )
                 }
@@ -1071,34 +1098,15 @@ private fun androidx.compose.foundation.lazy.LazyListScope.backupAndAboutCategor
     item {
         val osInfo = "${System.getProperty("os.name")} ${System.getProperty("os.version")} (${System.getProperty("os.arch")})"
         val jvmInfo = "${System.getProperty("java.version")} (${System.getProperty("java.vendor")})"
-        val appVersion = System.getProperty("jpackage.app-version", "1.0.0")
 
         SettingsCard(
             title = "Application & Runtime Information",
             subtitle = "Environment details for troubleshooting and diagnostics"
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                TvPathRow(label = "Application Version", path = "CloudStream Desktop $appVersion")
+                TvPathRow(label = "Application Version", path = "CloudStream Desktop ${com.lagradost.cloudstream4.update.DesktopIdentity.version}")
                 TvPathRow(label = "Java Runtime", path = jvmInfo)
                 TvPathRow(label = "Operating System", path = osInfo)
-            }
-        }
-    }
-
-    item {
-        SettingsCard(title = "Metadata attribution") {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Image(
-                    painter = painterResource(Res.drawable.tmdb_logo),
-                    contentDescription = "The Movie Database",
-                    modifier = Modifier.size(width = 36.dp, height = 26.dp)
-                )
-                Text(
-                    text = "This product uses the TMDB API but is not endorsed or certified by TMDB.",
-                    color = CsColors.textColor,
-                    fontSize = 13.sp
-                )
-                TvLinkRow(label = "The Movie Database", url = "https://www.themoviedb.org")
             }
         }
     }

@@ -4,8 +4,6 @@
 package com.lagradost.cloudstream3.network
 
 import android.webkit.CookieManager
-import android.webkit.CookieManager.CookieKey
-import com.lagradost.cloudstream3.InternalAPI
 import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
 import java.io.File
@@ -41,11 +39,6 @@ object WindowsWebViewSessionResolver {
         val timestamp: Long = System.currentTimeMillis(),
         val cookieEntries: List<CookieManager.CookieEntry> = emptyList()
     ) {
-        // Legacy SDK snapshots have no acquisition ticket. Their creation revision is
-        // only an upper bound and never permits replacing an already mutated key.
-        @get:com.fasterxml.jackson.annotation.JsonIgnore
-        internal val createdRevision = CookieManager.getInstance().nextRevision()
-
         fun isExpired(ttlMs: Long = DEFAULT_TTL_MS): Boolean {
             return (System.currentTimeMillis() - timestamp) > ttlMs
         }
@@ -69,20 +62,14 @@ object WindowsWebViewSessionResolver {
         val winPath: String
     )
 
-    private val sessionCache = mutableMapOf<String, CfSession>()
-    private val jar = CookieManager.getInstance()
-    private val ownedKeys = mutableMapOf<String, Set<CookieKey>>()
-    private val ownerRevision = mutableMapOf<String, Long>()
-    private val coldOwners = mutableSetOf<String>()
-    private val grants = mutableMapOf<String, DesktopSessionVault.StoredSession>()
+    private val sessionCache = ConcurrentHashMap<String, CfSession>()
+    private val browserCookiesByHost = mutableMapOf<String, List<CookieManager.CookieEntry>>()
     private val activeProcesses = CopyOnWriteArrayList<Process>()
     private val activeTempDirs = CopyOnWriteArrayList<File>()
     private val shutdownRegistered = java.util.concurrent.atomic.AtomicBoolean(false)
 
     init {
         registerJvmShutdownHook()
-        jar.onMutation = ::cookiesChanged
-        jar.onClear = ::clearAllCache
         rehydrateFromVault()
     }
 
@@ -90,20 +77,18 @@ object WindowsWebViewSessionResolver {
      * Rehydrates previously established and still-valid Cloudflare sessions from
      * the DPAPI-encrypted persistent session vault.
      */
-    internal fun initialize() = Unit
-
-    fun rehydrateFromVault() = jar.transaction {
-        for (host in DesktopSessionVault.storedHosts()) restore(host)
-    }
-
-    private fun restore(host: String): CfSession? {
-        val cold = coldOwners.remove(host)
-        if (host in ownerRevision && !cold) return null
-        val stored = DesktopSessionVault.readRecord(host) ?: return null
-        val capture = if (cold) ownerRevision.getValue(host) else jar.nextRevision()
-        val restored = publish(host, stored.asSession(), capture, bootstrap = !cold) ?: return null
-        if (stored.lastValidatedAt > 0 && stored.validationStatus == "VALID") grants[host] = stored
-        return restored
+    fun rehydrateFromVault() {
+        try {
+            val list = DesktopSessionVault.loadAllValidSessions()
+            for ((h, s) in list) {
+                cacheSession(h, s)
+            }
+            if (list.isNotEmpty()) {
+                println("[$TAG] Rehydrated ${list.size} session(s) from persistent AppData vault.")
+            }
+        } catch (t: Throwable) {
+            println("[$TAG] Notice: Rehydration from vault skipped (${t.javaClass.simpleName})")
+        }
     }
 
     private fun registerJvmShutdownHook() {
@@ -172,220 +157,104 @@ object WindowsWebViewSessionResolver {
      * Retrieves valid cached session for a host or base domain.
      * Automatically queries the persistent DPAPI session vault if not in memory.
      */
-    fun getCachedSession(host: String): CfSession? = jar.transaction {
-        val owner = host.lowercase().trim()
-        fun lookup(key: String) = (sessionCache[key] ?: restore(key))?.takeUnless { it.isExpired() }
-        lookup(owner) ?: owner.split('.').takeIf { it.size > 2 }?.takeLast(2)?.joinToString(".")?.let { base ->
-            lookup(base)?.let { session ->
-                if (session.cookieEntries.isEmpty()) session else {
-                    val applicable = session.cookieEntries.filter { it.hostOnly == false && owner.endsWith(".${it.domain}") }
-                    if (applicable.isEmpty()) null else structured(session, applicable)
-                }
+    fun getCachedSession(host: String): CfSession? {
+        val cleanHost = host.lowercase().trim()
+        val direct = sessionCache[cleanHost]
+        if (direct != null) {
+            if (!direct.isExpired()) return direct
+            sessionCache.remove(cleanHost)
+        }
+
+        // Check persistent vault for host
+        val vaultSession = DesktopSessionVault.loadSession(cleanHost)
+        if (vaultSession != null && !vaultSession.isExpired()) {
+            cacheSession(cleanHost, vaultSession)
+            return vaultSession
+        }
+
+        // Try base domain (e.g., tv10.egydead.live -> egydead.live)
+        val parts = cleanHost.split('.')
+        if (parts.size > 2) {
+            val baseDomain = parts.takeLast(2).joinToString(".")
+            val baseSession = sessionCache[baseDomain]
+            if (baseSession != null) {
+                if (!baseSession.isExpired()) return baseSession
+                sessionCache.remove(baseDomain)
+            }
+            val baseVaultSession = DesktopSessionVault.loadSession(baseDomain)
+            if (baseVaultSession != null && !baseVaultSession.isExpired()) {
+                cacheSession(baseDomain, baseVaultSession)
+                return baseVaultSession
             }
         }
+        return null
     }
 
-    private fun structured(session: CfSession, entries: List<CookieManager.CookieEntry>): CfSession =
-        session.copy(cookies = entries.associate { it.name to it.value }, cookieEntries = entries)
-
-    private fun publish(host: String, session: CfSession, capture: Long, bootstrap: Boolean = false): CfSession? {
-        if (capture < (ownerRevision[host] ?: 0L)) return sessionCache[host]
-        val previous = ownedKeys[host].orEmpty()
-        val entries = jar.reconcile(host, previous, session.cookieEntries, capture, bootstrap)
-        val canonical = if (entries.isEmpty() && session.cookieEntries.isEmpty() && previous.isEmpty())
-            session else structured(session, entries)
-        ownedKeys[host] = entries.mapTo(mutableSetOf()) { it.key }
-        ownerRevision[host] = capture
-        sessionCache[host] = canonical
-        return canonical
-    }
-
-    // Only HTTP/structured mutations of an already owned key can renew a grant.
-    // All reads, merges and encrypted replacements share the cookie transaction.
-    private fun cookiesChanged(origin: String?, keys: Set<CookieKey>) {
-        for ((host, owned) in ownedKeys) {
-            if (keys.none { it in owned }) continue
-            val current = sessionCache[host] ?: continue
-            val entries = jar.entries(owned)
-            sessionCache[host] = structured(current, entries)
-            val grant = grants[host] ?: continue
-            if (origin != host || current.isExpired()) continue
-            val now = System.currentTimeMillis()
-            val actual = entries.associateBy { it.key }
-            val eligible = grant.cookieEntries.mapNotNull { prior ->
-                if (prior.expiresAt <= now) return@mapNotNull null
-                if (prior.key !in keys) return@mapNotNull prior
-                actual[prior.key]?.takeIf { entry ->
-                    entry.expiresAt > now && entry.hostOnly == prior.hostOnly &&
-                        (!prior.secure || entry.secure) && (!prior.httpOnly || entry.httpOnly)
-                }
-            }
-            persistRenewal(host, grant, eligible)
-        }
-    }
-
-    private fun persistRenewal(host: String, grant: DesktopSessionVault.StoredSession, entries: List<CookieManager.CookieEntry>) {
-        if (entries == grant.cookieEntries) return
-        val next = grant.copy(cookieEntries = entries, cookies = emptyMap())
-        if (DesktopSessionVault.writeRecord(next)) grants[host] = next
-        else {
-            grants.remove(host)
-            DesktopSessionVault.discardKnownRecord(host)
-        }
-    }
-
-    internal fun forgetGrant(host: String): Boolean = grants.remove(host) != null
-
-    internal fun acceptHttpCookies(host: String, capture: Long, entries: List<CookieManager.CookieEntry>) = jar.transaction {
-        if (capture >= (ownerRevision[host] ?: 0L)) jar.applyHttpCookies(host, capture, entries)
-    }
-
-    private fun superseded(host: String, session: CfSession, capture: Long): Boolean =
-        capture < (ownerRevision[host] ?: 0L) ||
-            jar.changedSince(ownedKeys[host].orEmpty() + session.cookieEntries.map { it.key }, capture)
-
-    internal fun acceptNativeSession(host: String, json: JsonNode, capture: Long = jar.nextRevision()): CfSession? {
-        if (!json.path("cookieEntries").isArray) return null
+    internal fun acceptNativeSession(host: String, json: JsonNode): CfSession? {
+        val userAgent = json.path("userAgent").asText("")
         val entries = DesktopSessionVault.readCookieEntries(json, host)
-        return observeSnapshot(host, CfSession(emptyMap(), json.path("userAgent").asText(""), cookieEntries = entries), capture)
+        if (userAgent.isBlank() && entries.isEmpty()) return null
+        return CfSession(entries.associate { it.name to it.value }, userAgent, cookieEntries = entries)
+            .also { cacheSession(host, it) }
     }
 
-    internal fun observeSnapshot(host: String, session: CfSession, capture: Long): CfSession? = jar.transaction {
-        // An isolated browser profile cannot establish that an existing session ended.
-        sessionCache[host]?.let { return@transaction it.takeUnless { session -> session.isExpired() } }
-        if (host in grants || session.cookieEntries.none { !it.isExpired() } ||
-            capture <= (ownerRevision[host] ?: 0L) || superseded(host, session, capture)) return@transaction null
-        publish(host, session, capture, bootstrap = true)?.takeIf { it.cookieEntries.isNotEmpty() }
-    }
-
-    internal fun acceptSnapshot(host: String, session: CfSession, capture: Long): CfSession? = jar.transaction {
-        if (superseded(host, session, capture)) return@transaction sessionCache[host]
-        // A complete new snapshot can revoke old keys. It cannot grant a new identity persistence.
-        grants[host]?.let { grant ->
-            val present = session.cookieEntries.filterNot { it.isExpired() }.mapTo(mutableSetOf()) { it.key }
-            persistRenewal(host, grant, grant.cookieEntries.filter { it.key in present })
-        }
-        grants.remove(host) // a newly collected browser identity has no remember decision
-        publish(host, session, capture)
-    }
-
-    /** Legacy callers lack a capture generation. Central mutations are authoritative. */
+    /** Stores a resolved session and publishes its scoped cookies. */
     fun cacheSession(host: String, session: CfSession) {
-        val owner = host.lowercase().trim()
-        jar.transaction {
-            if (owner in sessionCache || session.createdRevision <= (ownerRevision[owner] ?: 0L)) return@transaction
-            val canonical = publish(owner, session, session.createdRevision, bootstrap = true)
-            if (session.cookieEntries.isNotEmpty() && canonical?.cookieEntries.isNullOrEmpty()) sessionCache.remove(owner)
-        }
-    }
-
-    internal fun saveAuthorized(owner: String, session: CfSession, clearance: Boolean, ttl: Long) = jar.transaction {
-        val now = System.currentTimeMillis()
-        if (ttl <= 0 || session.timestamp !in 1..now || session.timestamp + ttl <= now) return@transaction
-        val active = sessionCache[owner]
-        if (active == null) {
-            cacheSession(owner, session)
-        } else if (session.timestamp > active.timestamp && !superseded(owner, session, session.createdRevision)) {
-            acceptSnapshot(owner, session, session.createdRevision)
-        }
-        val current = sessionCache[owner] ?: return@transaction
-        if (current.timestamp != session.timestamp) return@transaction
-        // An already consented generation is kept current by the mutation path.
-        // Replaying an earlier save must not change its approved keys or lifetime.
-        if (owner in grants) return@transaction
-        val stored = DesktopSessionVault.StoredSession(owner, current.userAgent,
-            createdAt = current.timestamp, expiresAt = current.timestamp + ttl, lastValidatedAt = now,
-            clearanceAcquired = clearance, cookieEntries = current.cookieEntries.filter { it.expiresAt > now })
-        if (DesktopSessionVault.writeRecord(stored)) grants[owner] = stored
-    }
-
-    /** A host-only verification attempt retains the actual prior grant for cancellation. */
-    @InternalAPI
-    class VerificationAttempt internal constructor(private val host: String, private val capture: Long,
-        private val previousGrant: DesktopSessionVault.StoredSession?, private val disk: DesktopSessionVault.StoredSession?) {
-        private var published = false
-
-        fun persist(session: CfSession): Boolean = jar.transaction {
-            val expected = session.cookieEntries.filter { it.expiresAt > System.currentTimeMillis() }
-            if (!published || ownerRevision[host] != capture || sessionCache[host] != session ||
-                expected.isEmpty() || !coversStoredCookies(expected)) return@transaction false
-            saveAuthorized(host, session, false, DEFAULT_TTL_MS)
-            val restored = DesktopSessionVault.loadSession(host) ?: return@transaction false
-            restored.timestamp == session.timestamp && restored.userAgent == session.userAgent &&
-                restored.cookieEntries.toSet() == expected.toSet()
-        }
-
-        private fun coversStoredCookies(entries: List<CookieManager.CookieEntry>): Boolean {
-            val keys = entries.filter { !it.isExpired() }.mapTo(mutableSetOf()) { it.key }
-            return disk?.cookieEntries.orEmpty().all { it.isExpired() || it.key in keys }
-        }
-
-        fun publish(session: CfSession) = jar.transaction {
-            check(!superseded(host, session, capture) && coversStoredCookies(session.cookieEntries))
-            grants.remove(host) // provisional verification must not touch the previous encrypted record
-            publish(host, session, capture)
-            published = true
-        }
-
-        fun rollback(previous: CfSession?) = jar.transaction {
-            if (!published || ownerRevision[host] != capture) return@transaction
-            grants.remove(host)
-            val newerDeletions = previousGrant?.cookieEntries.orEmpty().filter { entry ->
-                jar.changedSince(listOf(entry.key), capture) && jar.entries(listOf(entry.key)).isEmpty()
-            }.mapTo(mutableSetOf()) { it.key }
-            val revision = jar.nextRevision()
-            val baseline = previous?.takeUnless { it.isExpired() }
-            val restored = jar.reconcile(host, ownedKeys[host].orEmpty(), baseline?.cookieEntries.orEmpty(),
-                capture, bootstrap = false, writeRevision = revision)
-            ownedKeys[host] = restored.mapTo(mutableSetOf()) { it.key }
-            ownerRevision[host] = revision
-            if (baseline == null) sessionCache.remove(host)
-            else sessionCache[host] = structured(baseline, restored)
-            if (previousGrant != null) {
-                grants[host] = previousGrant
-                persistRenewal(host, previousGrant, previousGrant.cookieEntries.filterNot { it.key in newerDeletions })
+        val cleanHost = host.lowercase().trim()
+        synchronized(browserCookiesByHost) {
+            if (session.cookieEntries.isNotEmpty()) {
+                val previous = browserCookiesByHost.put(cleanHost, session.cookieEntries).orEmpty()
+                CookieManager.getInstance().updateBrowserCookies(previous, session.cookieEntries)
             }
+            sessionCache[cleanHost] = session
         }
-
-        fun undoSave() = jar.transaction {
-            if (!published || ownerRevision[host] != capture || host !in grants) return@transaction
-            if (disk == null || !DesktopSessionVault.writeRecord(disk)) DesktopSessionVault.discardKnownRecord(host)
-            grants.remove(host)
+        val parts = cleanHost.split('.')
+        if (parts.size > 2) {
+            val baseDomain = parts.takeLast(2).joinToString(".")
+            sessionCache[baseDomain] = session
         }
     }
 
-    @InternalAPI
-    fun beginVerification(host: String): VerificationAttempt = jar.transaction {
-        VerificationAttempt(host, jar.nextRevision(), grants[host], DesktopSessionVault.readRecord(host))
+    /**
+     * Invalidates and clears cached session for a specific host from both memory
+     * and the persistent DPAPI session vault.
+     */
+    fun invalidateSession(host: String) {
+        val cleanHost = host.lowercase().trim()
+        synchronized(browserCookiesByHost) {
+            sessionCache.remove(cleanHost)
+            CookieManager.getInstance().updateBrowserCookies(browserCookiesByHost.remove(cleanHost).orEmpty(), emptyList())
+        }
+        DesktopSessionVault.invalidateSession(cleanHost)
+        val parts = cleanHost.split('.')
+        if (parts.size > 2) {
+            val baseDomain = parts.takeLast(2).joinToString(".")
+            sessionCache.remove(baseDomain)
+            DesktopSessionVault.invalidateSession(baseDomain)
+        }
     }
 
-    private fun clearOwner(host: String, revision: Long) {
-        jar.reconcile(host, ownedKeys.remove(host).orEmpty(), emptyList(), revision, false)
-        coldOwners.remove(host)
-        sessionCache.remove(host)
-        grants.remove(host)
-        ownerRevision[host] = revision
+    /**
+     * Clears cached session for a specific host.
+     */
+    fun clearCache(host: String) {
+        invalidateSession(host)
     }
 
-    fun invalidateSession(host: String) = jar.transaction {
-        val owner = host.lowercase().trim()
-        DesktopSessionVault.invalidateSession(owner)
-        clearOwner(owner, jar.nextRevision())
-    }
-
-    fun clearCache(host: String) = invalidateSession(host)
-
-    fun clearAllCache() = jar.transaction {
+    /**
+     * Clears all cached sessions from memory and persistent vault.
+     */
+    fun clearAllCache() {
+        sessionCache.clear()
         DesktopSessionVault.clearAllSessions()
-        for (owner in sessionCache.keys.toList()) clearOwner(owner, jar.nextRevision())
-        coldOwners.clear()
     }
 
-    fun clearMemoryCache() = jar.transaction {
-        for (owner in sessionCache.keys.toList()) {
-            clearOwner(owner, jar.nextRevision())
-            coldOwners.add(owner)
-        }
+    /**
+     * Clears in-memory RAM session cache without touching persistent AppData vault.
+     * Simulates application process termination or cold start.
+     */
+    fun clearMemoryCache() {
+        sessionCache.clear()
     }
 
     /**
@@ -511,7 +380,6 @@ object WindowsWebViewSessionResolver {
             val safeDir = createSafeTempDir()
             activeTempDirs.add(safeDir.file)
 
-            val capture = jar.nextRevision()
             val args = listOf(
                 bridgeExe.absolutePath,
                 "--url", url,
@@ -520,7 +388,7 @@ object WindowsWebViewSessionResolver {
                 "--interactive", interactiveFallback.toString(),
                 "--max-interactive-timeout", timeoutSeconds.toString(),
                 "--vault-dir", winVaultPath,
-                "--save-vault", "false",
+                "--save-vault", System.getProperty("os.name").startsWith("Windows", ignoreCase = true).toString(),
                 "--user-data-dir", safeDir.winPath
             )
 
@@ -547,8 +415,9 @@ object WindowsWebViewSessionResolver {
                     val json = mapper.readTree(output)
                     val success = json.get("success")?.asBoolean() ?: false
                     if (success) {
-                        val session = acceptNativeSession(cleanHost, json, capture)
+                        val session = acceptNativeSession(cleanHost, json)
                         if (session != null) {
+                            // The native bridge persists the structured snapshot with DPAPI.
                             println("[$TAG] Native WebView2 bridge resolved session for $cleanHost via ${json.get("stage")?.asText()}")
                             return session
                         }
@@ -592,7 +461,6 @@ object WindowsWebViewSessionResolver {
             return null to emptyList()
         }
 
-        val capture = jar.nextRevision()
         val port = ServerSocket(0).use { it.localPort }
         val safeDir = createSafeTempDir()
         activeTempDirs.add(safeDir.file)
@@ -761,11 +629,34 @@ object WindowsWebViewSessionResolver {
                 completedPromise.get(waitTimeoutMs, TimeUnit.MILLISECONDS)
             } catch (_: Throwable) {}
 
-            when (val result = CdpCookieParser.parseObservation(sendCdp("Storage.getCookies"), cleanHost)) {
-                is CdpCookieParser.ParseResult.Success -> observeSnapshot(cleanHost,
-                    CfSession(emptyMap(), nativeUserAgent, cookieEntries = result.entries), capture)
-                is CdpCookieParser.ParseResult.Failure -> Unit
-            }
+            // Extract cookies via the structured CDP parser while browser is alive.
+            // On Success: synchronize the structured cookie snapshot with CookieManager
+            // (preserving domain, path, secure, httpOnly, sameSite, expiry, hostOnly metadata).
+            // On Failure: do nothing — a parsing failure must never trigger destructive cookie synchronization.
+            // On Success with empty entries: this is a valid empty snapshot — do not treat it as failure,
+            // but also do not call synchronizeSessionSnapshot (which would delete existing cookies for this domain).
+            try {
+                val cookieRes = sendCdp("Storage.getCookies")
+                if (cookieRes != null) {
+                    val parseResult = CdpCookieParser.parseCdpCookiesResult(cookieRes, cleanHost)
+                    when (parseResult) {
+                        is CdpCookieParser.ParseResult.Success -> {
+                            val parsedEntries = parseResult.entries
+                            if (parsedEntries.isNotEmpty()) {
+                                cacheSession(cleanHost, CfSession(
+                                    cookies = parsedEntries.associate { it.name to it.value },
+                                    userAgent = nativeUserAgent,
+                                    cookieEntries = parsedEntries
+                                ))
+                            }
+                        }
+                        is CdpCookieParser.ParseResult.Failure -> {
+                            // Parsing failure: do not synchronize, do not delete cookies.
+                            println("[$TAG] CDP cookie parse failure for $cleanHost")
+                        }
+                    }
+                }
+            } catch (_: Throwable) {}
 
             if (!script.isNullOrBlank() && scriptCallback != null) {
                 try {

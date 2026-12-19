@@ -46,7 +46,9 @@ data class DownloadItemMetadata(
     val posterUrl: String? = null,
     val tvType: TvType = TvType.Movie,
     val apiName: String = "",
-    val url: String = ""
+    val url: String = "",
+    val parentUrl: String? = null,
+    val playbackEpisodeKey: String? = null
 ) {
     /**
      * Unique key for duplicate prevention (e.g. same provider + show + season + episode).

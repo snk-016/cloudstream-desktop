@@ -19,6 +19,9 @@ data class MediaItem(
     val mediaId: String? = null,
     val episodeKey: String? = null,
     val apiName: String? = null,
+    @kotlinx.serialization.Transient
+    val libraryItem: com.lagradost.cloudstream4.library.DesktopLibraryItem? = null,
+    val contentType: com.lagradost.cloudstream3.TvType? = libraryItem?.tvType,
 )
 
 enum class PlaybackState {
@@ -81,6 +84,7 @@ data class SubtitleTrack(
     override val language: String? = null,
     val uri: String? = null,
     val isExternal: Boolean = false,
+    @kotlinx.serialization.Transient val headers: Map<String, String> = emptyMap(),
 ) : Track
 
 @Immutable

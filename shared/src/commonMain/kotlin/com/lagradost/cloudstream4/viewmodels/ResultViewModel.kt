@@ -33,10 +33,19 @@ data class ProviderAvailabilityMatch(
     val providerName: String,
     val providerApiName: String,
     val searchResponse: SearchResponse,
+    val status: String = "Possible match",
     val matchConfidence: Float = 1.0f,
     val matchedTitle: String = searchResponse.name,
     val year: Int? = null,
-)
+) {
+    // Preserve ambiguous numeric suffixes. Only surface an explicit season marker.
+    val seasonLabel: String?
+        get() = seasonPattern.find(matchedTitle)?.groupValues?.get(1)?.let { "Season $it" }
+
+    private companion object {
+        val seasonPattern = Regex("""(?i)(?:^|[\s(\[-])(?:season|s|الموسم|موسم)\s*([0-9٠-٩]{1,3})(?![0-9٠-٩])""")
+    }
+}
 
 data class SeasonItem(
     val season: Int,
@@ -375,6 +384,20 @@ class ResultViewModel(
         state = state.copy(isExtractingLinks = false)
     }
 
+    fun recordExtraction(media: SearchResponse, child: ResultUiState) {
+        val status = when {
+            state.currentResponse is MovieLoadResponse && child.currentResponse is MovieLoadResponse &&
+                ProviderTitleMatcher.likelyExcerpt(state.currentResponse?.duration, child.currentResponse.duration) -> "Possible excerpt"
+            child.extractedLinks.isNotEmpty() -> "Sources Found"
+            child.linkExtractionError != null || child.errorMessage != null -> "Failed"
+            else -> return
+        }
+        state = state.copy(availableProviders = state.availableProviders.map {
+            if (it.searchResponse.apiName == media.apiName && it.searchResponse.url == media.url)
+                it.copy(status = status) else it
+        })
+    }
+
     fun searchProviderAvailability(response: LoadResponse) {
         providerSearchJob?.cancel()
         providerSearchJob = scope.launch {
@@ -414,12 +437,15 @@ class ResultViewModel(
                                 val searchRes = repo.search(query, page = 1)
                                 if (searchRes is Resource.Success) {
                                     val candidateItems = searchRes.value.items
-                                    val bestMatch = ProviderTitleMatcher.findBestMatch(
-                                        targetTitle = query,
+                                    val anime = response as? AnimeLoadResponse
+                                    val aliases = listOfNotNull(query, anime?.engName, anime?.japName)
+                                        .filter { it.isNotBlank() }.distinct()
+                                    val bestMatch = aliases.mapNotNull { title -> ProviderTitleMatcher.findBestMatch(
+                                        targetTitle = title,
                                         targetYear = response.year,
                                         targetType = response.type,
                                         candidates = candidateItems
-                                    )
+                                    ) }.maxByOrNull { it.confidence }
                                     if (bestMatch != null) {
                                         ProviderAvailabilityMatch(
                                             providerName = api.name,

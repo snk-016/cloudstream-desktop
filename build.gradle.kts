@@ -30,18 +30,19 @@ val regressionPatterns = mapOf(
         "*EpisodeDateTest"
     ),
     "shared" to listOf(
+        "*ProgressiveSearchTest", "*SearchKeyboardNavigationTest", "*DesktopSearchHistoryManagerTest", "*TmdbProviderAvailabilityTest",
         "*ProgressivePlaybackRelayTest",
+        "*HlsRelayTest",
+        "*PlaybackFailureTest",
         "*PlaybackCookieResolutionTest",
         "*ExternalPlayerSessionPropagationTest",
         "*ExternalPlayerManagerTest",
-        "*DashManifestSessionTest",
+        "*InternalPlaybackTest",
         "*MpvIpcClientTest",
         "*DesktopDownloadEngineTest",
         "*DesktopDownloadQueueManagerTest",
         "*RepositoryLifecycleTest",
         "*DynamicRepositoryLifecycleTest",
-        "*DesktopProviderSettingsTest",
-        "*DesktopOAuthTest",
         "*SecurityP0FixTest",
         "*CompatibilityDetectionTest",
         "*DesktopLifecycleRegressionTest.testRepeatedRapidAcquisitionCycles"
@@ -61,13 +62,6 @@ subprojects {
 
     tasks.withType<Test>().matching { it.name == "jvmTest" }.configureEach {
         regressionPatterns[module]?.forEach { filter.includeTestsMatching(it) }
-        if (platform == "windows" && module == "library") {
-            // The vault regression tests use the same native DPAPI bridge as the packaged app.
-            dependsOn(":desktopApp:buildWebView2Bridge")
-            val bridge = desktopBuildDir.map { it.file("desktopApp/native/webview2/CloudStreamWebViewBridge.exe") }
-            systemProperty("cloudstream.webview2.bridge", bridge.get().asFile.absolutePath)
-            inputs.files(bridge.map { it.asFile.parentFile })
-        }
         val profile = layout.buildDirectory.dir("test-profile").get().asFile
         systemProperty("user.home", profile.resolve("home").absolutePath)
         environment("APPDATA", profile.resolve("roaming").absolutePath)

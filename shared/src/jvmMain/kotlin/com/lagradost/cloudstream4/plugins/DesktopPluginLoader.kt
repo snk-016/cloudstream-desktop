@@ -22,14 +22,7 @@ class DesktopPluginLoader : IPluginLoader {
     private val loadedLoaders = ConcurrentHashMap<String, URLClassLoader>()
     private val loadedPlugins = ConcurrentHashMap<String, LoadedPlugin>()
 
-    private val settingsPanels = ConcurrentHashMap<String, DesktopProviderSettings.Panel>()
-
-    override suspend fun loadPlugin(file: File): Result<LoadedPlugin> = loadPlugin(file) { null }
-
-    internal suspend fun loadPlugin(
-        file: File,
-        settings: (BasePlugin) -> DesktopProviderSettings.Panel?,
-    ): Result<LoadedPlugin> = withContext(Dispatchers.IO) {
+    override suspend fun loadPlugin(file: File): Result<LoadedPlugin> = withContext(Dispatchers.IO) {
         mutex.withLock {
             runCatching {
                 val absolutePath = file.absolutePath
@@ -126,17 +119,6 @@ class DesktopPluginLoader : IPluginLoader {
                         filePath = absolutePath
                     )
 
-                    val panel = try {
-                        settings(instance)
-                    } catch (e: kotlinx.coroutines.CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        println("[DesktopPluginLoader] Provider settings unavailable (${e.javaClass.simpleName})")
-                        null
-                    } catch (e: LinkageError) {
-                        null
-                    }
-                    if (panel != null) settingsPanels[absolutePath] = panel
                     loadedLoaders[absolutePath] = classLoader
                     loadedPlugins[absolutePath] = result
                     success = true
@@ -178,7 +160,6 @@ class DesktopPluginLoader : IPluginLoader {
     }
 
     private fun unloadInternal(filePath: String): Boolean {
-        (settingsPanels.remove(filePath)?.plugin as? com.lagradost.cloudstream4.accounts.YoutubeAccountSettings)?.close()
         val plugin = loadedPlugins.remove(filePath)
         if (plugin != null) {
             try {
@@ -220,16 +201,6 @@ class DesktopPluginLoader : IPluginLoader {
             PluginEventManager.notifyPluginsChanged()
         }
         return wasLoaded
-    }
-
-    internal fun settingsPanel(filePath: String): DesktopProviderSettings.Panel? = settingsPanels[filePath]
-
-    internal suspend fun <T> withSettings(
-        filePath: String,
-        panel: DesktopProviderSettings.Panel,
-        block: () -> T,
-    ): T? = withContext(Dispatchers.IO) {
-        mutex.withLock { if (settingsPanels[filePath] === panel) block() else null }
     }
 
     fun getLoadedPlugin(filePath: String): LoadedPlugin? = loadedPlugins[filePath]

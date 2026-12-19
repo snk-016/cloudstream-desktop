@@ -1,10 +1,18 @@
 package com.lagradost.cloudstream4.ui.search
 
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.input.pointer.*
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.runtime.rememberCoroutineScope
+import com.lagradost.cloudstream4.ui.home.TvCarouselNavButton
+import com.lagradost.cloudstream4.utils.CarouselNavigationHelper
+import kotlinx.coroutines.launch
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.selection.toggleable
-import androidx.compose.ui.semantics.Role
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
@@ -23,7 +31,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -32,17 +40,13 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.Checkbox
-import com.lagradost.cloudstream4.verification.VerificationPhase
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.withFrameNanos
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -66,20 +70,15 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.lagradost.cloudstream3.SearchResponse
-import com.lagradost.cloudstream4.ui.components.horizontalProviderWheel
 import com.lagradost.cloudstream4.ui.components.PosterCard
 import com.lagradost.cloudstream4.ui.components.TvButton
 import com.lagradost.cloudstream4.ui.components.TvChip
 import com.lagradost.cloudstream4.ui.components.TvConfirmationDialog
 import com.lagradost.cloudstream4.ui.components.TvIcons
-import com.lagradost.cloudstream4.ui.home.TvCarouselNavButton
 import com.lagradost.cloudstream4.ui.theme.CsColors
 import com.lagradost.cloudstream4.ui.theme.CsDimens
 import com.lagradost.cloudstream4.viewmodels.SearchContentTypeFilter
 import com.lagradost.cloudstream4.viewmodels.SearchViewModel
-import com.lagradost.cloudstream4.utils.CarouselNavigationHelper
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.launch
 
 /**
  * Authentic CloudStream Android TV Search Screen (matches fragment_search_tv.xml).
@@ -96,33 +95,13 @@ fun SearchScreen(
     val focusManager = LocalFocusManager.current
 
     val searchInputFocusRequester = remember { FocusRequester() }
-    val providerRowState = rememberLazyListState()
-    val providerScope = rememberCoroutineScope()
-    val providerFocusRequesters = remember(state.availableApis) {
-        List(state.availableApis.size + 1) { FocusRequester() }
-    }
-    var focusedProviderIndex by remember(state.availableApis) { mutableStateOf<Int?>(null) }
-    var providerFocusJob by remember { mutableStateOf<Job?>(null) }
-    val selectedProviderIndex = state.availableApis.indexOfFirst { it === state.selectedApi } + 1
-
-    fun focusProvider(index: Int) {
-        providerFocusJob?.cancel()
-        providerFocusJob = providerScope.launch {
-            if (providerRowState.layoutInfo.visibleItemsInfo.none { it.index == index }) {
-                providerRowState.scrollToItem(index)
-                withFrameNanos { }
-            }
-            runCatching { providerFocusRequesters[index].requestFocus() }
-        }
-    }
-
-    fun enterProviderRow() = focusProvider(selectedProviderIndex)
+    val providerChipFocusRequester = remember { FocusRequester() }
     val contentTypeChipFocusRequester = remember { FocusRequester() }
     val firstHistoryChipFocusRequester = remember { FocusRequester() }
     val firstResultFocusRequester = remember { FocusRequester() }
     val resultFocusRequesters = remember { mutableMapOf<String, FocusRequester>() }
 
-    var lastFocusedUrl by remember { mutableStateOf<String?>(null) }
+    var lastFocusedUrl by rememberSaveable { mutableStateOf<String?>(null) }
     var showClearHistoryDialog by remember { mutableStateOf(false) }
 
     // Focus restoration and memory cleanup effect when returning from details or when results update
@@ -140,6 +119,9 @@ fun SearchScreen(
         }
     }
 
+    val searchInteractionSource = remember { MutableInteractionSource() }
+    val searchHasFocus by searchInteractionSource.collectIsFocusedAsState()
+
     Column(
         modifier = modifier
             .fillMaxSize()
@@ -153,16 +135,15 @@ fun SearchScreen(
                             searchInputFocusRequester.requestFocus()
                         } catch (_: Throwable) {}
                         true
-                    } else {
+                    } else if (searchHasFocus) {
                         focusManager.clearFocus()
                         true
-                    }
+                    } else false
                 } else false
             }
     ) {
         // TV Search Box Container (matches search_background in fragment_search_tv.xml)
-        val searchInteractionSource = remember { MutableInteractionSource() }
-        val isSearchFocused by searchInteractionSource.collectIsFocusedAsState()
+        val isSearchFocused = searchHasFocus
         val isSearchHovered by searchInteractionSource.collectIsHoveredAsState()
         val isSearchActive = isSearchFocused || isSearchHovered
 
@@ -204,7 +185,7 @@ fun SearchScreen(
 
                     BasicTextField(
                         value = state.query,
-                        onValueChange = { viewModel.onQueryChange(it) },
+                        onValueChange = { lastFocusedUrl = null; viewModel.onQueryChange(it) },
                         modifier = Modifier
                             .fillMaxWidth()
                             .focusRequester(searchInputFocusRequester)
@@ -214,7 +195,7 @@ fun SearchScreen(
                                         Key.DirectionDown -> {
                                             if (state.availableApis.isNotEmpty()) {
                                                 try {
-                                                    enterProviderRow()
+                                                    providerChipFocusRequester.requestFocus()
                                                     true
                                                 } catch (_: Throwable) { false }
                                             } else {
@@ -238,21 +219,13 @@ fun SearchScreen(
                                                     }
                                                 } else if (state.availableApis.isNotEmpty()) {
                                                     try {
-                                                        enterProviderRow()
+                                                        providerChipFocusRequester.requestFocus()
                                                     } catch (_: Throwable) {}
                                                 } else {
                                                     try {
                                                         contentTypeChipFocusRequester.requestFocus()
                                                     } catch (_: Throwable) {}
                                                 }
-                                            }
-                                            true
-                                        }
-                                        Key.Escape -> {
-                                            if (state.query.isNotEmpty()) {
-                                                viewModel.clear()
-                                            } else {
-                                                focusManager.clearFocus()
                                             }
                                             true
                                         }
@@ -302,89 +275,70 @@ fun SearchScreen(
 
         // Horizontal Provider Filter Chips (matches tvtypes_chips_scroll)
         if (state.availableApis.isNotEmpty()) {
-            val canScrollBack by remember { derivedStateOf { providerRowState.canScrollBackward } }
-            val canScrollForward by remember { derivedStateOf { providerRowState.canScrollForward } }
-            val viewportWidth by remember { derivedStateOf { providerRowState.layoutInfo.viewportSize.width } }
-            LaunchedEffect(selectedProviderIndex, viewportWidth) {
-                if (viewportWidth > 0 && focusedProviderIndex == null) {
-                    val bounds = providerRowState.layoutInfo
-                    val visible = bounds.visibleItemsInfo.any {
-                        it.index == selectedProviderIndex && it.offset >= bounds.viewportStartOffset &&
-                            it.offset + it.size <= bounds.viewportEndOffset
+            val providers = listOf(null) + state.availableApis
+            val scroll = rememberScrollState()
+            val scope = rememberCoroutineScope()
+            val widths = remember(providers) { IntArray(providers.size) }
+            val gap = with(LocalDensity.current) { 8.dp.roundToPx() }
+            val focus = remember(providers) {
+                List(providers.size) { if (it == 0) providerChipFocusRequester else FocusRequester() }
+            }
+            // Home can change the selected provider while this row is off screen.
+            LaunchedEffect(providers, state.selectedApi, scroll.maxValue, scroll.viewportSize) {
+                val index = providers.indexOf(state.selectedApi)
+                if (index < 0 || scroll.viewportSize == 0) return@LaunchedEffect
+                val start = (0 until index).sumOf { widths[it] + gap }
+                val end = start + widths[index]
+                if (start < scroll.value || end > scroll.value + scroll.viewportSize) scroll.scrollTo(start)
+            }
+            fun move(forward: Boolean, step: Int = 3) {
+                val starts = widths.runningFold(0) { x, w -> x + w + gap }
+                val first = starts.indexOfLast { it <= scroll.value }
+                val target = CarouselNavigationHelper.calculateTargetIndex(first, forward, providers.size, step)
+                scope.launch { scroll.animateScrollTo(starts[target]) }
+            }
+            Row(Modifier.fillMaxWidth().pointerInput(providers, gap) {
+                awaitPointerEventScope {
+                    while (true) {
+                        val event = awaitPointerEvent(PointerEventPass.Initial)
+                        if (event.type != PointerEventType.Scroll) continue
+                        val delta = event.changes.first().scrollDelta
+                        val amount = if (delta.x != 0f) delta.x else delta.y
+                        if (amount != 0f) {
+                            event.changes.forEach { it.consume() }
+                            move(amount > 0, 1)
+                        }
                     }
-                    if (!visible) providerRowState.scrollToItem(selectedProviderIndex)
                 }
-            }
-
-            fun scrollProviders(forward: Boolean) {
-                providerScope.launch {
-                    val target = CarouselNavigationHelper.calculateTargetIndex(
-                        providerRowState.firstVisibleItemIndex, forward, providerFocusRequesters.size
-                    )
-                    providerRowState.animateScrollToItem(target)
-                }
-            }
-
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                TvCarouselNavButton(
-                    icon = { TvIcons.ChevronLeft(size = 18.dp, color = it) },
-                    enabled = canScrollBack,
-                    tooltip = "Scroll providers left",
-                    onClick = { scrollProviders(false) }
-                )
-                LazyRow(
-                    state = providerRowState,
-                    modifier = Modifier
-                        .weight(1f)
-                        .horizontalProviderWheel(providerRowState),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    items(providerFocusRequesters.size) { index ->
-                        val api = state.availableApis.getOrNull(index - 1)
+            }, verticalAlignment = Alignment.CenterVertically) {
+                TvCarouselNavButton({ TvIcons.ChevronLeft(size = 18.dp, color = it) },
+                    scroll.canScrollBackward, "Previous providers", { move(false) })
+                Row(Modifier.weight(1f).horizontalScroll(scroll), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    providers.forEachIndexed { index, api ->
                         TvChip(
                             text = api?.name ?: "All Providers",
-                            count = if (index == 0) state.availableApis.size else null,
-                            selected = if (api == null) state.selectedApi == null else state.selectedApi?.name == api.name,
-                            focusRequester = providerFocusRequesters[index],
-                            modifier = Modifier
-                                .onFocusChanged {
-                                    if (it.isFocused) focusedProviderIndex = index
-                                    else if (focusedProviderIndex == index) focusedProviderIndex = null
-                                }
+                            count = if (api == null) state.availableApis.size else null,
+                            selected = state.selectedApi?.name == api?.name,
+                            focusRequester = focus[index],
+                            modifier = Modifier.widthIn(max = 300.dp).onSizeChanged { widths[index] = it.width }
                                 .onPreviewKeyEvent { event ->
-                                    if (event.type == KeyEventType.KeyDown) {
-                                        when (event.key) {
-                                            Key.DirectionLeft -> {
-                                                if (index > 0) focusProvider(index - 1)
-                                                true
-                                            }
-                                            Key.DirectionRight -> {
-                                                if (index < providerFocusRequesters.lastIndex) focusProvider(index + 1)
-                                                true
-                                            }
-                                            Key.DirectionUp -> runCatching { searchInputFocusRequester.requestFocus() }.getOrDefault(false)
-                                            Key.DirectionDown -> runCatching { contentTypeChipFocusRequester.requestFocus() }.getOrDefault(false)
-                                            Key.Enter, Key.NumPadEnter -> {
-                                                viewModel.selectApi(api)
-                                                true
-                                            }
-                                            else -> false
-                                        }
-                                    } else event.key == Key.Enter || event.key == Key.NumPadEnter
+                                    if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                                    when (event.key) {
+                                        Key.DirectionLeft -> focus.getOrNull(index - 1)?.requestFocus()
+                                        Key.DirectionRight -> focus.getOrNull(index + 1)?.requestFocus()
+                                        Key.DirectionUp -> searchInputFocusRequester.requestFocus()
+                                        Key.DirectionDown -> contentTypeChipFocusRequester.requestFocus()
+                                        Key.Enter, Key.NumPadEnter -> viewModel.selectApi(api)
+                                        else -> return@onPreviewKeyEvent false
+                                    }
+                                    true
                                 },
                             onClick = { viewModel.selectApi(api) }
                         )
                     }
                 }
-                TvCarouselNavButton(
-                    icon = { TvIcons.ChevronRight(size = 18.dp, color = it) },
-                    enabled = canScrollForward,
-                    tooltip = "Scroll providers right",
-                    onClick = { scrollProviders(true) }
-                )
+                TvCarouselNavButton({ TvIcons.ChevronRight(size = 18.dp, color = it) },
+                    scroll.canScrollForward, "Next providers", { move(true) })
             }
 
             Spacer(modifier = Modifier.height(10.dp))
@@ -400,7 +354,7 @@ fun SearchScreen(
                             Key.DirectionUp -> {
                                 if (state.availableApis.isNotEmpty()) {
                                     try {
-                                        enterProviderRow()
+                                        providerChipFocusRequester.requestFocus()
                                         true
                                     } catch (_: Throwable) { false }
                                 } else {
@@ -459,51 +413,12 @@ fun SearchScreen(
 
         Spacer(modifier = Modifier.height(16.dp))
 
-        if (System.getProperty("os.name").startsWith("Windows", ignoreCase = true) &&
-            viewModel.sessionOrigin() != null && state.verification.none { it.explicit }) {
-            TvButton(text = "Set up provider session", onClick = { viewModel.prepareSession() })
-            Spacer(Modifier.height(12.dp))
-        }
-
-        if (state.verification.isNotEmpty()) {
-            Column(modifier = Modifier.fillMaxWidth().background(CsColors.primaryGrayBackground).padding(16.dp)) {
-                for (request in state.verification) {
-                    var rememberSession by remember(request.api, request.origin, request.explicit) { mutableStateOf(false) }
-                    val message = when (request.phase) {
-                        VerificationPhase.REQUIRED -> if (request.explicit) "Provider session" else "Verification required"
-                        VerificationPhase.VERIFYING -> "Waiting for user verification"
-                        VerificationPhase.ACCEPTED -> "Service access validated"
-                        VerificationPhase.DENIED -> "Service access remains denied"
-                        VerificationPhase.CANCELLED -> "Verification cancelled"
-                        VerificationPhase.TIMED_OUT -> "Verification timed out"
-                        VerificationPhase.FAILED -> "Verification unavailable"
-                    }
-                    Text(message, color = CsColors.textColor, fontSize = 18.sp)
-                    Text(request.origin, color = CsColors.grayTextColor, fontSize = 14.sp)
-                    if (request.phase == VerificationPhase.VERIFYING) {
-                        TvButton(text = "Cancel verification", onClick = { viewModel.cancelVerification() })
-                    } else if (request.phase != VerificationPhase.ACCEPTED) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Row(
-                                modifier = Modifier.toggleable(value = rememberSession, role = Role.Checkbox, onValueChange = { rememberSession = it }),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Checkbox(checked = rememberSession, onCheckedChange = null)
-                                Text("Remember eligible session", color = CsColors.textColor)
-                            }
-                            Spacer(Modifier.width(16.dp))
-                            TvButton(text = if (request.explicit) "Open WebView2" else "Verify", isPrimary = true, onClick = { viewModel.verify(request, rememberSession) })
-                        }
-                    }
-                }
-                state.verificationSummary?.let {
-                    Text("Cookies available: ${it.validCookies}; " + if (it.persisted) "Encrypted persistence confirmed" else "Memory only",
-                        color = CsColors.grayTextColor, fontSize = 13.sp)
-                }
+        state.partialMessage?.let { message ->
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(message, Modifier.weight(1f), color = CsColors.textColor, fontSize = 13.sp)
+                TvButton("Retry", { viewModel.executeSearch(force = true, recordHistory = false) })
             }
-            Spacer(Modifier.height(12.dp))
         }
-
         // Search Results State Area (matches search_autofit_results)
         Box(
             modifier = Modifier
@@ -646,6 +561,7 @@ fun SearchScreen(
                             color = CsColors.colorOngoing
                         )
                         Spacer(modifier = Modifier.height(8.dp))
+                        TvButton("Retry", { viewModel.executeSearch(force = true, recordHistory = false) })
                         if (error != null) {
                             Text(
                                 text = error,
@@ -662,7 +578,7 @@ fun SearchScreen(
                 ) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         Text(
-                            text = "No Results Found",
+                            text = if (state.partialMessage == null) "No Results Found" else "No matches from responding providers",
                             fontSize = 18.sp,
                             fontWeight = FontWeight.Bold,
                             color = CsColors.textColor
@@ -720,6 +636,7 @@ fun SearchScreen(
                             item = item,
                             onClick = {
                                 lastFocusedUrl = item.url
+                                viewModel.addHistoryQuery(state.query)
                                 onSelectMedia(item)
                             },
                             modifier = Modifier
@@ -744,6 +661,7 @@ fun SearchScreen(
                                             }
                                             Key.Enter, Key.NumPadEnter, Key.Spacebar -> {
                                                 lastFocusedUrl = item.url
+                                                viewModel.addHistoryQuery(state.query)
                                                 onSelectMedia(item)
                                                 true
                                             }

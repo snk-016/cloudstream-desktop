@@ -20,29 +20,6 @@ class CdpStructuredCookieExtractionTest {
         return CdpCookieParser.parseCdpCookiesResult(mapper.readTree(json), host)
     }
 
-    @Test
-    fun observationKeepsThreeScopedCookiesAndRejectsIncompleteOrPartitionedRecords() {
-        val result = mapper.createObjectNode()
-        val cookies = result.putObject("result").putArray("cookies")
-        val names = listOf("remember_web_fixture", "XSRF-TOKEN", "witanime-session")
-        for (name in names + listOf("incomplete", "partitioned")) {
-            val cookie = cookies.addObject().put("name", name).put("value", "synthetic")
-                .put("domain", "fixture.example").put("path", "/account").put("session", true)
-                .put("secure", true).put("httpOnly", name != "XSRF-TOKEN").put("sameSite", "Strict")
-            if (name != "XSRF-TOKEN") cookie.put("hostOnly", true)
-            if (name == "incomplete") cookie.remove("secure")
-            if (name == "partitioned") cookie.putObject("partitionKey")
-        }
-        val parsed = assertIs<CdpCookieParser.ParseResult.Success>(CdpCookieParser.parseObservation(result, "fixture.example"))
-        assertEquals(names, parsed.entries.map { it.name })
-        for (entry in parsed.entries) {
-            assertTrue(entry.secure)
-            assertEquals(if (entry.name == "XSRF-TOKEN") null else true, entry.hostOnly)
-            assertEquals("Strict", entry.sameSite)
-            assertEquals("/account", entry.path)
-        }
-    }
-
     private fun freshCm(): CookieManager {
         val cm = CookieManager.getInstance()
         cm.removeAllCookies(null)

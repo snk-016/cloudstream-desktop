@@ -81,19 +81,27 @@ object DesktopSessionVault {
         ttlMs: Long = WindowsWebViewSessionResolver.DEFAULT_TTL_MS
     ) {
         val clean = canonicalHost(host) ?: return
-        WindowsWebViewSessionResolver.saveAuthorized(clean, session, clearanceAcquired, ttlMs)
-    }
+        val now = System.currentTimeMillis()
+        val expiresAt = session.timestamp + ttlMs
+        if (expiresAt <= now || session.timestamp > now) return
+        WindowsWebViewSessionResolver.cacheSession(clean, session)
+        if (!isWindows()) return
 
-    internal fun writeRecord(stored: StoredSession): Boolean {
-        if (!isWindows() || stored.expiresAt <= System.currentTimeMillis()) return false
-        return runCatching {
-            runBridge("--protect-session", getSessionFile(stored.host), mapper.writeValueAsString(stored)) != null
-        }.getOrDefault(false)
-    }
+        val stored = StoredSession(
+            host = clean,
+            userAgent = session.userAgent,
+            cookies = if (session.cookieEntries.isEmpty()) session.cookies else emptyMap(),
+            createdAt = session.timestamp,
+            expiresAt = expiresAt,
+            lastValidatedAt = now,
+            validationStatus = "VALID",
+            clearanceAcquired = clearanceAcquired,
+            cookieEntries = session.cookieEntries.filter { it.expiresAt > now }
+        )
 
-    // Called only for a file whose encrypted identity was established by this process.
-    internal fun discardKnownRecord(host: String) {
-        if (isWindows()) java.nio.file.Files.deleteIfExists(getSessionFile(host).toPath())
+        runCatching {
+            runBridge("--protect-session", getSessionFile(clean), mapper.writeValueAsString(stored))
+        }
     }
 
     fun replaceSession(host: String, newSession: WindowsWebViewSessionResolver.CfSession, clearanceAcquired: Boolean = true) {
@@ -101,16 +109,13 @@ object DesktopSessionVault {
     }
 
     /** Loads only authenticated DPAPI data. Legacy plaintext and unreadable files stay untouched. */
-    fun loadSession(host: String): WindowsWebViewSessionResolver.CfSession? =
-        CookieManager.getInstance().transaction { readRecord(host)?.asSession() }
-
-    internal fun readRecord(host: String): StoredSession? {
+    fun loadSession(host: String): WindowsWebViewSessionResolver.CfSession? {
         if (!isWindows()) return null
         val clean = canonicalHost(host) ?: return null
         val file = getSessionFile(clean)
         if (!file.isFile) return null
         val json = runBridge("--decrypt-session", file) ?: return null
-        return runCatching { parseRecord(mapper.readTree(json), clean) }.getOrNull()
+        return runCatching { readStoredSession(mapper.readTree(json), clean) }.getOrNull()
     }
 
     internal fun readCookieEntries(root: JsonNode, host: String): List<CookieManager.CookieEntry> {
@@ -140,19 +145,19 @@ object DesktopSessionVault {
         }
     }
 
-    internal fun readStoredSession(root: JsonNode, host: String) = parseRecord(root, host)?.asSession()
-
-    private fun parseRecord(root: JsonNode, host: String): StoredSession? {
+    internal fun readStoredSession(root: JsonNode, host: String): WindowsWebViewSessionResolver.CfSession? {
         val now = System.currentTimeMillis()
         val created = root.path("createdAt").asLong()
-        val expiry = root.path("expiresAt").asLong()
-        if (root.path("host").asText() != host || expiry <= now || created !in 1..now) return null
+        if (root.path("host").asText() != host || root.path("expiresAt").asLong() <= now ||
+            created <= 0L || created > now
+        ) return null
         val entries = readCookieEntries(root, host).filter { it.expiresAt > now }
         val legacy = root.path("cookies").fields().asSequence()
             .filter { it.value.isTextual }.associate { it.key to it.value.textValue() }
-        return StoredSession(host, root.path("userAgent").asText(""), legacy, created, expiry,
-            root.path("lastValidatedAt").asLong(0), root.path("validationStatus").asText(""),
-            root.path("clearanceAcquired").asBoolean(), entries)
+        return WindowsWebViewSessionResolver.CfSession(
+            legacy + entries.associate { it.name to it.value },
+            root.path("userAgent").asText(""), created, entries
+        )
     }
 
     /**
@@ -215,27 +220,32 @@ object DesktopSessionVault {
      * Rehydrates all valid, unexpired sessions from AppData on application startup.
      */
     fun loadAllValidSessions(): List<Pair<String, WindowsWebViewSessionResolver.CfSession>> {
-        return storedHosts().mapNotNull { host -> loadSession(host)?.let { host to it } }
-    }
-
-    internal fun storedHosts(): List<String> {
         if (!isWindows()) return emptyList()
-        return getVaultDirectory().listFiles { f -> f.isFile && f.name.endsWith(".session") }
-            .orEmpty().mapNotNull { canonicalHost(it.nameWithoutExtension) }
+        val directory = getVaultDirectory()
+        if (!directory.isDirectory) return emptyList()
+        val json = runBridge("--rehydrate-vault", directory) ?: return emptyList()
+        val root = runCatching { mapper.readTree(json) }.getOrNull() ?: return emptyList()
+        if (!root.isArray) return emptyList()
+        return root.mapNotNull { item ->
+            val host = canonicalHost(item.path("host").asText()) ?: return@mapNotNull null
+            readStoredSession(item, host)?.let { host to it }
+        }
     }
 
-    fun invalidateSession(host: String) = CookieManager.getInstance().transaction {
-        val clean = canonicalHost(host) ?: return@transaction
-        val known = WindowsWebViewSessionResolver.forgetGrant(clean)
-        if (isWindows() && getSessionFile(clean).isFile && (known || runBridge("--decrypt-session", getSessionFile(clean)) != null))
-            discardKnownRecord(clean)
+    fun invalidateSession(host: String) {
+        val clean = canonicalHost(host) ?: return
+        val file = getSessionFile(clean)
+        if (isWindows() && file.isFile && runBridge("--decrypt-session", file) != null)
+            runCatching { file.delete() }
     }
 
-    fun clearAllSessions() = CookieManager.getInstance().transaction {
-        for (host in storedHosts()) invalidateSession(host)
+    fun clearAllSessions() {
+        if (!isWindows()) return
+        val files = getVaultDirectory().listFiles { f -> f.isFile && f.name.endsWith(".session") }.orEmpty()
+        for (file in files) invalidateSession(file.nameWithoutExtension)
     }
 
-    private fun runBridge(command: String, path: File, input: String? = null): String? {
+    internal fun runBridge(command: String, path: File, input: String? = null): String? {
         val bridge = WindowsWebViewSessionResolver.findBridgeExecutable() ?: return null
         val child = try {
             ProcessBuilder(bridge.absolutePath, command, path.absolutePath)
@@ -267,7 +277,3 @@ object DesktopSessionVault {
         }
     }
 }
-
-internal fun DesktopSessionVault.StoredSession.asSession() = WindowsWebViewSessionResolver.CfSession(
-    cookies + cookieEntries.associate { it.name to it.value }, userAgent, createdAt, cookieEntries
-)

@@ -21,14 +21,26 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.TextButton
+import com.lagradost.cloudstream4.downloader.RecoveredVideo
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
@@ -105,6 +117,7 @@ fun DownloadsScreen(
                 )
             }
 
+            RescanDownloads(viewModel)
             // Clear Completed action (only shown when completed items exist)
             if (uiState.totalCompletedCount > 0) {
                 TvButton(
@@ -136,71 +149,21 @@ fun DownloadsScreen(
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(horizontal = 28.dp),
-                contentPadding = PaddingValues(vertical = 24.dp),
-                verticalArrangement = Arrangement.spacedBy(24.dp)
+                contentPadding = PaddingValues(vertical = 24.dp)
             ) {
-                // Section 1: Active Downloads
                 if (uiState.activeEntries.isNotEmpty()) {
-                    item {
-                        SectionHeader(
-                            title = "Active Downloads",
-                            count = uiState.totalActiveCount
-                        )
-                    }
-
-                    items(
-                        items = uiState.activeEntries,
-                        key = { downloadListKey(DownloadListSection.Active, it.id) }
-                    ) { entry ->
-                        when (entry) {
-                            is DownloadEntryUiState.Standalone -> {
-                                ActiveDownloadCard(
-                                    item = entry.item,
-                                    viewModel = viewModel
-                                )
-                            }
-                            is DownloadEntryUiState.SeriesGroup -> {
-                                SeriesGroupCard(
-                                    group = entry,
-                                    viewModel = viewModel,
-                                    isActiveGroup = true
-                                )
-                            }
-                        }
-                    }
+                    item { SectionHeader("Active Downloads", uiState.totalActiveCount) }
+                    downloadEntries(uiState.activeEntries, viewModel, active = true)
                 }
-
-                // Section 2: Completed Downloads
                 if (uiState.completedEntries.isNotEmpty()) {
                     item {
                         SectionHeader(
-                            title = "Completed Downloads",
-                            count = uiState.totalCompletedCount
+                            "Completed Downloads",
+                            uiState.totalCompletedCount,
+                            if (uiState.activeEntries.isEmpty()) Modifier else Modifier.padding(top = 24.dp)
                         )
                     }
-
-                    items(
-                        items = uiState.completedEntries,
-                        key = { downloadListKey(DownloadListSection.Completed, it.id) }
-                    ) { entry ->
-                        when (entry) {
-                            is DownloadEntryUiState.Standalone -> {
-                                CompletedDownloadCard(
-                                    item = entry.item,
-                                    viewModel = viewModel,
-                                    onPlayCompleted = onPlayCompleted
-                                )
-                            }
-                            is DownloadEntryUiState.SeriesGroup -> {
-                                SeriesGroupCard(
-                                    group = entry,
-                                    viewModel = viewModel,
-                                    isActiveGroup = false,
-                                    onPlayCompleted = onPlayCompleted
-                                )
-                            }
-                        }
-                    }
+                    downloadEntries(uiState.completedEntries, viewModel, active = false, onPlayCompleted = onPlayCompleted)
                 }
             }
         }
@@ -680,16 +643,94 @@ private fun EmptyDownloadsState() {
     }
 }
 
+// Keep episodes in the outer viewport. A Column inside a lazy item would
+// compose and measure the entire season before the first row could appear.
+private fun LazyListScope.downloadEntries(
+    entries: List<DownloadEntryUiState>,
+    viewModel: DownloadsViewModel,
+    active: Boolean,
+    onPlayCompleted: ((DownloadItemUiState) -> Unit)? = null
+) {
+    val card = Modifier.padding(top = 24.dp)
+    entries.forEach { entry ->
+        when (entry) {
+            is DownloadEntryUiState.Standalone -> item("movie:${entry.id}", "movie:$active") {
+                if (active) ActiveDownloadCard(entry.item, viewModel, card)
+                else CompletedDownloadCard(entry.item, viewModel, onPlayCompleted, card)
+            }
+            is DownloadEntryUiState.SeriesGroup -> {
+                seriesRows(entry, viewModel, active, onPlayCompleted)
+            }
+        }
+    }
+}
+
+private fun LazyListScope.seriesRows(
+    group: DownloadEntryUiState.SeriesGroup,
+    viewModel: DownloadsViewModel,
+    active: Boolean,
+    onPlayCompleted: ((DownloadItemUiState) -> Unit)?
+) {
+    // A series can have both active and completed episodes.
+    val key = "$active:${group.id}"
+    item(key, "series:$active") {
+        SeriesGroupCard(group, viewModel, active, Modifier.padding(top = 24.dp))
+    }
+    if (!group.isExpanded) return
+
+    group.seasons.forEach { seasonGroup ->
+        if (group.seasons.size > 1 || seasonGroup.seasonNumber > 0) {
+            item("season:${seasonGroup.seasonNumber}:$key", "season") {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(CsColors.boxItemBackground)
+                        .padding(horizontal = 16.dp)
+                        .padding(top = 14.dp, bottom = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = seasonGroup.seasonName,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = CsColors.textColor
+                    )
+                    Text(
+                        text = "(${seasonGroup.episodes.size} episodes)",
+                        fontSize = 11.sp,
+                        color = CsColors.grayTextColor
+                    )
+                }
+            }
+        }
+        items(
+            items = seasonGroup.episodes,
+            key = { "episode:${it.id}" },
+            contentType = { "episode:$active" }
+        ) { episode ->
+            val row = Modifier
+                .background(CsColors.boxItemBackground)
+                .padding(horizontal = 16.dp)
+                .padding(top = 10.dp)
+            if (active) ActiveEpisodeItemRow(episode, viewModel, row)
+            else CompletedEpisodeItemRow(episode, viewModel, onPlayCompleted, row)
+        }
+    }
+    item("end:$key", "seriesEnd") {
+        Spacer(Modifier.fillMaxWidth().height(16.dp).background(CsColors.boxItemBackground))
+    }
+}
+
 /**
  * Grouped TV Series Card displaying series title, poster, aggregate stats,
- * and expandable/collapsible list of episodes organized by season.
+ * and the expansion toggle for its lazy episode rows.
  */
 @Composable
 private fun SeriesGroupCard(
     group: DownloadEntryUiState.SeriesGroup,
     viewModel: DownloadsViewModel,
     isActiveGroup: Boolean,
-    onPlayCompleted: ((DownloadItemUiState) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     Box(
@@ -790,54 +831,6 @@ private fun SeriesGroupCard(
                         }
                     }
                 )
-            }
-
-            // Expanded Episodes List
-            if (group.isExpanded) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(1.dp)
-                        .background(CsColors.iconGrayBackground)
-                )
-
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    group.seasons.forEach { seasonGroup ->
-                        if (group.seasons.size > 1 || seasonGroup.seasonNumber > 0) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(top = 4.dp, bottom = 2.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                Text(
-                                    text = seasonGroup.seasonName,
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = CsColors.textColor
-                                )
-                                Text(
-                                    text = "(${seasonGroup.episodes.size} episodes)",
-                                    fontSize = 11.sp,
-                                    color = CsColors.grayTextColor
-                                )
-                            }
-                        }
-
-                        seasonGroup.episodes.forEach { epItem ->
-                            if (isActiveGroup) {
-                                ActiveEpisodeItemRow(item = epItem, viewModel = viewModel)
-                            } else {
-                                CompletedEpisodeItemRow(
-                                    item = epItem,
-                                    viewModel = viewModel,
-                                    onPlayCompleted = onPlayCompleted
-                                )
-                            }
-                        }
-                    }
-                }
             }
         }
     }
@@ -1074,5 +1067,64 @@ private fun CompletedEpisodeItemRow(
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun RescanDownloads(viewModel: DownloadsViewModel) {
+    val scope = rememberCoroutineScope()
+    var preview by remember { mutableStateOf<List<RecoveredVideo>>(emptyList()) }
+    var message by remember { mutableStateOf<String?>(null) }
+    var busy by remember { mutableStateOf(false) }
+    fun runScan(import: Boolean) {
+        if (busy) return
+        busy = true
+        val confirmed = preview
+        preview = emptyList()
+        message = if (import) "Verifying files…" else "Scanning the configured download folder…"
+        scope.launch {
+            try {
+                if (import) {
+                    val count = withContext(Dispatchers.IO) { viewModel.importRescan(confirmed) }
+                    message = if (count == 1) "Imported one local video. The original file is unchanged."
+                        else "Imported $count local videos. Original files are unchanged."
+                } else {
+                    preview = withContext(Dispatchers.IO) { viewModel.previewRescan() }
+                    message = if (preview.isEmpty()) "No new complete MP4 files found."
+                        else if (preview.size == 1) "Add this video to Downloads? The file stays in place."
+                        else "Add these ${preview.size} videos as local downloads? Files stay in place."
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                message = "Could not verify the folder or save the queue. Check folder access and rescan."
+            } finally {
+                busy = false
+            }
+        }
+    }
+    TvButton(text = "Rescan Downloads", onClick = { runScan(false) })
+    message?.let { status ->
+        AlertDialog(
+            onDismissRequest = { if (!busy) message = null },
+            title = { Text("Rescan Downloads") },
+            text = {
+                Column {
+                    Text(status)
+                    if (preview.isNotEmpty()) LazyColumn(Modifier.heightIn(max = 240.dp)) {
+                        items(preview) { Text(it.relativePath, modifier = Modifier.padding(vertical = 6.dp)) }
+                    }
+                }
+            },
+            confirmButton = {
+                if (!busy && preview.isNotEmpty())
+                    TextButton(onClick = { runScan(true) }) { Text(if (preview.size == 1) "Import" else "Import all", color = CsColors.textColor) }
+            },
+            dismissButton = {
+                if (!busy) TextButton(onClick = { message = null }) {
+                    Text(if (preview.isEmpty()) "Close" else "Cancel", color = CsColors.textColor)
+                }
+            }
+        )
     }
 }

@@ -38,7 +38,6 @@ namespace CloudStream.WebView2Bridge
 
     public class BridgeResult
     {
-        public bool candidateCollected { get; set; }
         public bool success { get; set; }
         public string stage { get; set; }
         public string host { get; set; }
@@ -75,15 +74,11 @@ namespace CloudStream.WebView2Bridge
                 string rehydrateVaultDir = null;
                 string decryptSessionFile = null;
                 string protectSessionFile = null;
-                bool manualVerification = false;
-                string fixtureOrigin = null;
 
                 for (int i = 0; i < args.Length; i++)
                 {
                     string a = args[i];
-                    if (a.Equals("--manual-verification", StringComparison.OrdinalIgnoreCase)) manualVerification = true;
-                    else if (a.Equals("--fixture-origin", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length) fixtureOrigin = args[++i];
-                    else if (a.Equals("--url", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+                    if (a.Equals("--url", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
                         url = args[++i];
                     else if (a.Equals("--host", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
                         host = args[++i];
@@ -135,8 +130,7 @@ namespace CloudStream.WebView2Bridge
                     try { host = new Uri(url).Host; } catch { host = "unknown"; }
                 }
 
-                if (manualVerification) { saveVault = false; }
-                if (!manualVerification && string.IsNullOrEmpty(vaultDir))
+                if (string.IsNullOrEmpty(vaultDir))
                 {
                     string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
                     vaultDir = Path.Combine(localAppData, "CloudStream", "sessions");
@@ -150,20 +144,6 @@ namespace CloudStream.WebView2Bridge
                     isTempUserData = true;
                 }
 
-                if (manualVerification) {
-                    Uri target;
-                    if (!Uri.TryCreate(url, UriKind.Absolute, out target) || !CloudStreamResolverForm.PermittedInitialOrigin(target, fixtureOrigin) ||
-                        !string.Equals(target.DnsSafeHost, host, StringComparison.OrdinalIgnoreCase))
-                        throw new InvalidOperationException("Invalid verification origin");
-                    string owned = Path.GetFullPath(userDataDir);
-                    if (!owned.StartsWith("C:\\", StringComparison.OrdinalIgnoreCase)) throw new InvalidOperationException("Owned C path required");
-                    string current = owned;
-                    while (!string.IsNullOrEmpty(current)) {
-                        if ((Directory.Exists(current) || File.Exists(current)) && (File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0)
-                            throw new InvalidOperationException("Reparse path refused");
-                        current = Path.GetDirectoryName(current);
-                    }
-                }
                 if (!Directory.Exists(userDataDir))
                 {
                     Directory.CreateDirectory(userDataDir);
@@ -174,7 +154,7 @@ namespace CloudStream.WebView2Bridge
 
                 using (var resolver = new CloudStreamResolverForm(
                     url, host, autoTimeoutSec, allowInteractive, maxInteractiveTimeoutSec,
-                    vaultDir, saveVault, userDataDir, isTempUserData, manualVerification, fixtureOrigin))
+                    vaultDir, saveVault, userDataDir, isTempUserData))
                 {
                     Application.Run(resolver);
                     return resolver.ExitCode;
@@ -302,9 +282,6 @@ namespace CloudStream.WebView2Bridge
         private readonly bool _saveVault;
         private readonly string _userDataDir;
         private readonly bool _isTempUserData;
-        private readonly bool _manual;
-        private bool _collecting;
-        private readonly Uri _approvedOrigin;
 
         private WebView2 _wv;
         private CoreWebView2Environment _env;
@@ -330,7 +307,7 @@ namespace CloudStream.WebView2Bridge
             string vaultDir,
             bool saveVault,
             string userDataDir,
-            bool isTempUserData, bool manualVerification = false, string fixtureOrigin = null)
+            bool isTempUserData)
         {
             _targetUrl = url;
             _cleanHost = host.ToLowerInvariant().Trim();
@@ -341,12 +318,9 @@ namespace CloudStream.WebView2Bridge
             _saveVault = saveVault;
             _userDataDir = userDataDir;
             _isTempUserData = isTempUserData;
-            _manual = manualVerification;
-            if (_manual) _approvedOrigin = new Uri(url);
             ExitCode = 1;
 
             InitializeInvisibleForm();
-            if (_manual) { TransitionToStageB(); this.Text = "CloudStream — User-assisted verification"; }
         }
 
         private void InitializeInvisibleForm()
@@ -395,7 +369,7 @@ namespace CloudStream.WebView2Bridge
                 _wv.CoreWebView2.NewWindowRequested += (s, args) =>
                 {
                     args.Handled = true;
-                    if (!_manual && !string.IsNullOrEmpty(args.Uri))
+                    if (!string.IsNullOrEmpty(args.Uri))
                     {
                         _wv.CoreWebView2.Navigate(args.Uri);
                     }
@@ -403,22 +377,13 @@ namespace CloudStream.WebView2Bridge
 
                 _wv.NavigationCompleted += async (s, args) =>
                 {
-                    _navigationCompleted = args.IsSuccess;
-                    if (!_manual) await CheckVerificationState();
+                    if (args.IsSuccess)
+                    {
+                        _navigationCompleted = true;
+                    }
+                    await CheckVerificationState();
                 };
 
-                if (_manual) {
-                    _wv.CoreWebView2.NavigationStarting += (sender, nav) => {
-                        _navigationCompleted = false;
-                        Uri destination;
-                        if (!Uri.TryCreate(nav.Uri, UriKind.Absolute, out destination) || !SameOrigin(_approvedOrigin, destination)) {
-                            nav.Cancel = true;
-                            FinishManualFailure("MANUAL_ORIGIN_BLOCKED", "Navigation outside approved origin", 21);
-                        }
-                    };
-                    _wv.CoreWebView2.DownloadStarting += (sender, download) => { download.Cancel = true; };
-                    _wv.CoreWebView2.PermissionRequested += (sender, permission) => { permission.State = CoreWebView2PermissionState.Deny; };
-                }
                 _wv.CoreWebView2.Navigate(_targetUrl);
 
                 _pollTimer = new System.Windows.Forms.Timer();
@@ -449,10 +414,6 @@ namespace CloudStream.WebView2Bridge
 
             double elapsedSec = _stopwatch.Elapsed.TotalSeconds;
 
-            if (_manual) {
-                if (elapsedSec >= _maxInteractiveTimeoutSec) FinishManualFailure("MANUAL_TIMEOUT", "User interaction timed out", 20);
-                return;
-            }
             // Step 1: Check if already verified
             await CheckVerificationState();
             if (_completed) return;
@@ -533,7 +494,7 @@ namespace CloudStream.WebView2Bridge
             headerPanel.Controls.Add(titleLabel);
 
             var subtitleLabel = new Label();
-            subtitleLabel.Text = _manual ? "Service: " + _approvedOrigin.GetLeftPart(UriPartial.Authority) : "Please complete the verification below to continue to " + _cleanHost;
+            subtitleLabel.Text = "Please complete the verification below to continue to " + _cleanHost;
             subtitleLabel.Font = new Font("Segoe UI", 9F, FontStyle.Regular);
             subtitleLabel.ForeColor = Color.FromArgb(180, 180, 180);
             subtitleLabel.AutoSize = true;
@@ -556,30 +517,14 @@ namespace CloudStream.WebView2Bridge
                 this.Close();
             };
             headerPanel.Controls.Add(cancelButton);
-            // The panel has its default width before parenting. Compute right-aligned
-            // positions after layout instead of anchoring against that temporary width.
-            headerPanel.SizeChanged += (sender, args) => { cancelButton.Left = headerPanel.ClientSize.Width - 96; };
-            if (_manual) {
-                var continueButton = new Button();
-                continueButton.Text = "Return to app";
-                continueButton.Size = new Size(120, 32);
-                continueButton.ForeColor = Color.White;
-                continueButton.BackColor = Color.FromArgb(45, 45, 50);
-                continueButton.FlatStyle = FlatStyle.Flat;
-                continueButton.Location = new Point(this.ClientSize.Width - 245, 18);
-                continueButton.Anchor = AnchorStyles.Top | AnchorStyles.Right;
-                continueButton.Click += async (sender, args) => { await CollectManualCandidate(); };
-                headerPanel.Controls.Add(continueButton);
-                headerPanel.SizeChanged += (sender, args) => { continueButton.Left = headerPanel.ClientSize.Width - 232; };
-            }
 
             this.Controls.Add(headerPanel);
             _wv.BringToFront();
 
             // Center dialog on screen
             var screenArea = Screen.PrimaryScreen.WorkingArea;
-            int dlgWidth = _manual ? 880 : 920;
-            int dlgHeight = _manual ? 580 : 680;
+            int dlgWidth = 920;
+            int dlgHeight = 680;
             this.Size = new Size(dlgWidth, dlgHeight);
             this.Location = new Point((screenArea.Width - dlgWidth) / 2, (screenArea.Height - dlgHeight) / 2);
             this.Opacity = 1.0;
@@ -587,60 +532,6 @@ namespace CloudStream.WebView2Bridge
             this.ResumeLayout(true);
             this.BringToFront();
             this.Activate();
-        }
-
-        public static bool PermittedInitialOrigin(Uri target, string fixtureOrigin) {
-            if (!string.IsNullOrEmpty(target.UserInfo) || !string.IsNullOrEmpty(target.Query) || !string.IsNullOrEmpty(target.Fragment) || target.AbsolutePath != "/") return false;
-            if (target.Scheme == "https") return true;
-            return target.Scheme == "http" && target.Host == "127.0.0.1" && !target.IsDefaultPort &&
-                target.GetLeftPart(UriPartial.Authority) == fixtureOrigin;
-        }
-
-        private static bool SameOrigin(Uri left, Uri right) {
-            return string.IsNullOrEmpty(right.UserInfo) && left.Scheme == right.Scheme &&
-                string.Equals(left.DnsSafeHost, right.DnsSafeHost, StringComparison.OrdinalIgnoreCase) && left.Port == right.Port;
-        }
-
-        private void FinishManualFailure(string stage, string reason, int code) {
-            if (_completed || _cancelled) return;
-            _completed = true;
-            if (_pollTimer != null) _pollTimer.Stop();
-            ExitCode = code;
-            Console.WriteLine(_json.Serialize(new BridgeResult { success=false, stage=stage, host=_cleanHost, reason=reason }));
-            this.Close();
-        }
-
-        private async System.Threading.Tasks.Task CollectManualCandidate() {
-            if (_completed || _cancelled || _collecting || !_navigationCompleted || _wv.CoreWebView2 == null) return;
-            _collecting = true;
-            try {
-                Uri current;
-                if (!Uri.TryCreate(_wv.CoreWebView2.Source, UriKind.Absolute, out current) || !SameOrigin(_approvedOrigin, current)) {
-                    FinishManualFailure("MANUAL_ORIGIN_BLOCKED", "Origin unavailable", 21); return;
-                }
-                string ua = _json.Deserialize<string>(await _wv.CoreWebView2.ExecuteScriptAsync("navigator.userAgent"));
-                var entries = new List<SessionCookie>();
-                var list = await _wv.CoreWebView2.CookieManager.GetCookiesAsync("");
-                foreach (var c in list) {
-                    string domain = (c.Domain ?? "").ToLowerInvariant();
-                    bool hostOnly = !domain.StartsWith(".", StringComparison.Ordinal);
-                    domain = domain.TrimStart('.');
-                    if (domain.Length == 0 || (_cleanHost != domain && (hostOnly || !_cleanHost.EndsWith("."+domain,StringComparison.Ordinal)))) continue;
-                    entries.Add(new SessionCookie { name=c.Name, value=c.Value, domain=domain, path=c.Path,
-                        expiresAt=c.IsSession ? -1L : new DateTimeOffset(c.Expires.ToUniversalTime()).ToUnixTimeMilliseconds(),
-                        secure=c.IsSecure, httpOnly=c.IsHttpOnly, hostOnly=hostOnly, sameSite=c.SameSite.ToString() });
-                }
-                if (_completed || _cancelled) return;
-                if (entries.Count > 64 || string.IsNullOrWhiteSpace(ua)) { FinishManualFailure("MANUAL_ERROR", "Candidate unavailable", 22); return; }
-                _completed = true;
-                if (_pollTimer != null) _pollTimer.Stop();
-                ExitCode = 0;
-                // This is NOT a verification result and is never persisted by the manual bridge.
-                Console.WriteLine(_json.Serialize(new BridgeResult { success=false, candidateCollected=true,
-                    stage="MANUAL_CANDIDATE", host=_cleanHost, cookieEntries=entries, userAgent=ua, savedToVault=false }));
-                this.Close();
-            } catch { FinishManualFailure("MANUAL_ERROR", "Candidate unavailable", 22); }
-            finally { _collecting=false; }
         }
 
         private async System.Threading.Tasks.Task CheckVerificationState()
@@ -777,7 +668,7 @@ namespace CloudStream.WebView2Bridge
             var res = new BridgeResult
             {
                 success = false,
-                stage = _manual ? "MANUAL_CANCELLED" : (_isStageB ? "STAGE_B_CANCELLED" : "STAGE_A_CANCELLED"),
+                stage = _isStageB ? "STAGE_B_CANCELLED" : "STAGE_A_CANCELLED",
                 host = _cleanHost,
                 title = _lastTitle,
                 reason = "USER_CANCELLED",

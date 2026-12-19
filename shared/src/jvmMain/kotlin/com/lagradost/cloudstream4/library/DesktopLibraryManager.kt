@@ -385,6 +385,43 @@ class DesktopLibraryManager(
         )
     }
 
+    fun resumePosition(id: String, episode: String?): Long {
+        val record = getItem(id) ?: return 0
+        val progress = if (episode != null) record.episodeProgress[episode]
+            else record.progress.takeIf { record.lastEpisodeKey == null }
+        return progress?.takeUnless { it.isEffectivelyCompleted() }?.positionMillis?.coerceAtLeast(0) ?: 0
+    }
+
+    // The title summary drives Continue Watching. Only the individual episode owns its resume point.
+    suspend fun recordPlayback(
+        id: String, episode: String?, position: Long, duration: Long,
+        fallback: DesktopLibraryItem?, current: () -> Boolean
+    ) = mutex.withLock {
+        if (!current() || isClosed.get() || position <= 0 || duration <= 0) return@withLock
+        val items = libraryState.value.items
+        val now = System.currentTimeMillis()
+        val base = items.find { it.id == id } ?: fallback?.takeIf { it.id == id }?.copy(addedAt = now)
+            ?: return@withLock
+        val progress = DesktopPlaybackProgress(position.coerceAtMost(duration), duration)
+        if (base.progress == progress && base.lastEpisodeKey == episode) return@withLock
+        val finished = progress.isEffectivelyCompleted()
+        val updated = base.copy(
+            progress = progress, lastEpisodeKey = episode,
+            episodeProgress = if (episode == null) base.episodeProgress else base.episodeProgress + (episode to progress),
+            watchedEpisodes = if (episode != null && finished && episode !in base.watchedEpisodes)
+                base.watchedEpisodes + (episode to now) else base.watchedEpisodes,
+            status = when {
+                finished && (episode == null || base.tvType == TvType.Movie) -> DesktopWatchStatus.COMPLETED
+                base.status == DesktopWatchStatus.COMPLETED && finished -> base.status
+                else -> DesktopWatchStatus.WATCHING
+            },
+            updatedAt = now
+        )
+        val next = DesktopLibraryState(items.filterNot { it.id == id } + updated)
+        persist(next)
+        _libraryState.value = next
+    }
+
     override fun close() {
         if (isClosed.compareAndSet(false, true)) {
             scope.cancel()

@@ -1,9 +1,6 @@
 name: Independent Desktop build
 
 on:
-  push:
-    branches: [main]
-  pull_request:
   workflow_dispatch:
 
 permissions:
@@ -61,3 +58,10 @@ jobs:
             printf 'Source revision %s\n' "$GITHUB_SHA" > BUILD.txt
             java -version >> BUILD.txt 2>&1
           )
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: cloudstream-desktop-${{ matrix.platform }}-x64
+          retention-days: 7
+          if-no-files-found: error
+          path: ${{ runner.temp }}/desktop-artifact

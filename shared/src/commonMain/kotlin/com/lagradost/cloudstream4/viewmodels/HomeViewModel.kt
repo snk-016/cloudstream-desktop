@@ -137,11 +137,15 @@ class HomeViewModel(
             homeSections = if (targetApi == null || isNone) emptyList() else state.homeSections,
             featuredItem = if (targetApi == null || isNone) null else state.featuredItem,
             featuredItems = if (targetApi == null || isNone) emptyList() else state.featuredItems,
-            isLoading = if (isNone) false else state.isLoading,
-            errorMessage = if (targetApi == null && apis.isEmpty() && !isNone) "No providers available" else null
+            isLoading = if (isNone || targetApi == null) false else state.isLoading,
+            errorMessage = when {
+                targetApi == null && apis.isEmpty() && !isNone -> "No providers available"
+                isNone || targetApi == null || shouldReload -> null
+                else -> state.errorMessage
+            }
         )
 
-        if (isNone) {
+        if (isNone || targetApi == null) {
             currentJob?.cancel()
         } else if (targetApi != null && shouldReload) {
             loadHome(targetApi)
@@ -217,8 +221,9 @@ class HomeViewModel(
         }
 
         currentJob?.cancel()
+        state = state.copy(isLoading = true, errorMessage = null, homeSections = emptyList(),
+            featuredItem = null, featuredItems = emptyList())
         currentJob = scope.launch {
-            state = state.copy(isLoading = true, errorMessage = null)
             val repo = APIRepository(api)
 
             try {
@@ -228,9 +233,11 @@ class HomeViewModel(
 
                 when (result) {
                     is Resource.Success -> {
-                        val sections = result.value.filterNotNull()
-                            .flatMap { it.items }
-                            .filter { it.list.isNotEmpty() }
+                        val sections = mutableListOf<HomePageList>()
+                        val homePages = result.value.filterNotNull()
+                        for (hp in homePages) {
+                            sections.addAll(hp.items.filter { it.list.isNotEmpty() })
+                        }
 
                         val featuredCandidates = sections.flatMap { it.list }
                             .filter { !it.posterUrl.isNullOrBlank() }
@@ -251,7 +258,7 @@ class HomeViewModel(
                     is Resource.Failure -> {
                         state = state.copy(
                             isLoading = false,
-                            errorMessage = result.errorString
+                            errorMessage = "Provider catalog request failed."
                         )
                     }
                     is Resource.Loading -> {
@@ -263,7 +270,7 @@ class HomeViewModel(
             } catch (t: Throwable) {
                 state = state.copy(
                     isLoading = false,
-                    errorMessage = t.message ?: "Unknown error while loading home"
+                    errorMessage = "Could not load the provider catalog."
                 )
             }
         }

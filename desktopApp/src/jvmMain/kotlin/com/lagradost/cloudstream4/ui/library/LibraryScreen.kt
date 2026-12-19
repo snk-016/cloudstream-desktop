@@ -252,6 +252,7 @@ fun LibraryScreen(
                 items(state.items, key = { it.id }) { item ->
                     PosterCard(
                         item = item.toSearchResponse(),
+                        lastEpisodeKey = item.lastEpisodeKey,
                         progressFraction = item.getContinueWatchingProgress(),
                         onClick = { onSelectMedia(item.toSearchResponse()) },
                         modifier = Modifier.fillMaxWidth()

@@ -1,6 +1,5 @@
 package com.lagradost.cloudstream4.player
 
-import com.lagradost.cloudstream3.network.beginAdaptiveCookieExchange
 import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpServer
 import okhttp3.Call
@@ -32,28 +31,43 @@ import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
-/** Serves fixed resources through an expiring loopback capability. */
+/** Serves a single resource or a closed graph of HLS resources. Each HTTP request starts again at the original URL. */
 internal class ProgressivePlaybackRelay private constructor(
     private val upstream: HttpUrl,
     private val headers: Map<String, String>,
     private val cookies: (String) -> String,
     private val lifetime: Duration,
     private val client: OkHttpClient,
-    private val hls: Boolean
+    private val subtitle: Boolean,
+    hls: Boolean
 ) : Closeable {
-    private val route = "/media/" + Base64.getUrlEncoder().withoutPadding().encodeToString(
+    private val token = "/media/" + Base64.getUrlEncoder().withoutPadding().encodeToString(
         ByteArray(32).also(random::nextBytes)
     )
+    private val route = token + if (hls) ".m3u8" else ""
     private val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 16)
     private val authority = "127.0.0.1:${server.address.port}"
-    private data class Resource(val url: HttpUrl, val playlist: Boolean, val credentials: Boolean, val depth: Int)
-    private val root = Resource(upstream, hls, true, 0)
-    private val rootPath = if (hls) "$route/index.m3u8" else route
-    val url: String = "http://$authority$rootPath"
-    private val byPath = ConcurrentHashMap<String, Resource>()
-    private val paths = mutableMapOf<Resource, String>()
-
+    private val routes = if (hls) HlsRoutes("http://$authority") else null
+    val url: String = "http://$authority$route"
     private val closed = AtomicBoolean()
+
+    @Volatile internal var hlsActivity: Long? = if (routes != null) System.nanoTime() else null
+        private set
+    @Volatile private var interrupted = false
+    @Volatile internal var accessDenied = false
+        private set
+    @Volatile internal var failure: PlaybackFailure? = null
+        private set
+
+    // Observe upstream operations only. A player closing its local socket is not a network failure.
+    private inline fun <T> upstreamRead(block: () -> T): T = try {
+        block()
+    } catch (error: IOException) {
+        if (!closed.get() && !interrupted && !subtitle && failure !in setOf(PlaybackFailure.HLS, PlaybackFailure.ENCRYPTION))
+            failure = upstreamFailure(error)
+        throw error
+    }
+
     private val active = ConcurrentHashMap.newKeySet<Call>()
     private val expiresAt = System.nanoTime() + lifetime.toNanos()
     private val workers = ThreadPoolExecutor(
@@ -71,9 +85,9 @@ internal class ProgressivePlaybackRelay private constructor(
 
     private fun handle(exchange: HttpExchange) {
         try {
-            val path = exchange.requestURI.rawPath.orEmpty()
-            val resource = if (MessageDigest.isEqual(rootPath.toByteArray(), path.toByteArray())) root else byPath[path]
-            if (closed.get() || System.nanoTime() - expiresAt >= 0 || resource == null ||
+            val validRoute = MessageDigest.isEqual(route.toByteArray(), exchange.requestURI.rawPath.orEmpty().toByteArray())
+            val resource = if (validRoute) null else routes?.lookup(exchange.requestURI.rawPath.orEmpty())
+            if (closed.get() || System.nanoTime() - expiresAt >= 0 || (!validRoute && resource == null) ||
                 exchange.requestURI.rawQuery != null || exchange.requestURI.isAbsolute ||
                 exchange.requestHeaders["Host"] != listOf(authority) ||
                 exchange.requestHeaders.containsKey("Origin")
@@ -94,12 +108,7 @@ internal class ProgressivePlaybackRelay private constructor(
                 exchange.sendResponseHeaders(400, -1)
                 return
             }
-            if (resource.playlist && (range != null && range != "bytes=0-" || method != "GET")) {
-                exchange.sendResponseHeaders(400, -1)
-                return
-            }
-            if (resource.playlist) serve(exchange, resource, method, null, null)
-            else serve(exchange, resource, method, range, requested)
+            serve(exchange, method, range, requested, resource)
         } catch (_: IOException) {
             fail(exchange)
         } catch (_: IllegalArgumentException) {
@@ -109,43 +118,57 @@ internal class ProgressivePlaybackRelay private constructor(
         }
     }
 
-    private fun serve(exchange: HttpExchange, resource: Resource, method: String, range: String?, requested: ByteRange?) {
-        var target = resource.url
-        var sendCredentials = resource.credentials
+    private fun serve(exchange: HttpExchange, method: String, range: String?, requested: ByteRange?, resource: HlsRoutes.Resource?) {
+            fetch(exchange, method, range, requested, resource)
+    }
+
+    private fun fetch(exchange: HttpExchange, method: String, range: String?, requested: ByteRange?,
+                      resource: HlsRoutes.Resource?) {
+        val playlist = routes != null && resource?.playlist != false
+        var target = resource?.url ?: upstream
+        var sendCredentials = resource?.credentials ?: true
         repeat(MAX_REDIRECTS + 1) { step ->
             // OkHttp can bypass Dns for numeric hosts, so validate those before opening a connection.
             if (client === productionClient && isNumericHost(target.host) &&
                 !isPublicAddress(InetAddress.getByName(target.host))) {
+                if (routes != null) failure = PlaybackFailure.HLS
                 exchange.sendResponseHeaders(502, -1)
                 return
             }
-            val request = Request.Builder().url(target).method(method, null)
+            val request = Request.Builder().url(target).method(if (playlist) "GET" else method, null)
                 .header("Accept-Encoding", "identity")
-            if (range != null) request.header("Range", range)
-            val renewal = if (hls && sendCredentials) beginAdaptiveCookieExchange(target) else null
+            if (!playlist && range != null) request.header("Range", range)
+            if (routes != null && (accessDenied || interrupted)) {
+                exchange.sendResponseHeaders(if (accessDenied) 403 else 502, -1)
+                return
+            }
             if (sendCredentials) {
                 headers.forEach { (name, value) -> request.header(name, value) }
-                val cookie = if (hls) renewal?.first.orEmpty() else cookies(target.toString())
+                val cookie = cookies(target.toString())
                 if (cookie.isNotEmpty()) request.header("Cookie", cookie)
             }
             val call = client.newCall(request.build())
             active.add(call)
             try {
                 if (closed.get()) return
-                call.execute().use { response ->
+                upstreamRead { call.execute() }.use { response ->
+                    if (routes == null || failure == PlaybackFailure.SERVICE && response.isSuccessful) failure = null
+                    if (!subtitle && response.code in setOf(502, 503, 504) &&
+                        failure != PlaybackFailure.HLS && failure != PlaybackFailure.ENCRYPTION
+                    ) failure = PlaybackFailure.SERVICE
                     if (response.code !in redirects) {
-                        if (hls && response.header("cf-mitigated").equals("challenge", ignoreCase = true)) {
-                            exchange.sendResponseHeaders(502, -1)
-                            return
-                        }
-                        val onAccepted = { renewal?.second?.invoke(response.headers("Set-Cookie")); Unit }
-                        if (resource.playlist) writeManifest(exchange, response, sendCredentials, resource.depth, onAccepted)
-                        else writeResponse(exchange, response, requested, onAccepted)
+                        if (playlist && response.code == 200) {
+                            writePlaylist(exchange, response, routes, target, resource == null, sendCredentials)
+                        } else if (playlist && response.code == 206) {
+                            failure = PlaybackFailure.HLS
+                            fail(exchange)
+                        } else writeResponse(exchange, response, requested, resource)
                         return
                     }
                     val next = response.header("Location")?.let(target::resolve)
-                        ?.takeIf { if (hls) isAdaptiveResourceUrl(it) else isResourceUrl(it) }
+                        ?.takeIf { if (routes != null) HlsRoutes.valid(it) else isResourceUrl(it) }
                     if (next == null || step == MAX_REDIRECTS || (target.isHttps && !next.isHttps)) {
+                        if (routes != null) failure = PlaybackFailure.HLS
                         exchange.sendResponseHeaders(502, -1)
                         return
                     }
@@ -159,57 +182,41 @@ internal class ProgressivePlaybackRelay private constructor(
         }
     }
 
-    private fun writeManifest(exchange: HttpExchange, response: Response, credentials: Boolean, depth: Int,
-                              onAccepted: () -> Unit) {
-        val body = response.body
-        if (response.code != 200 || body == null ||
-            response.header("Content-Encoding")?.equals("identity", ignoreCase = true) == false) {
-            exchange.sendResponseHeaders(502, -1)
-            return
-        }
-        val source = body.source()
-        if (source.request(MAX_PLAYLIST_BYTES + 1)) {
-            exchange.sendResponseHeaders(415, -1)
-            return
-        }
-        val text = Charsets.UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(source.readByteArray())).toString()
-        val finalUrl = response.request.url
-        val manifest = HlsRelayManifest.rewrite(text) { reference, playlist ->
-            if (reference.any { it.code < 33 || it.code == 127 || it == '{' || it == '}' || it == '\\' }) null
-            else finalUrl.resolve(reference)?.takeIf(::isAdaptiveResourceUrl)?.let { target ->
-                val nextDepth = if (playlist) depth + 1 else 0
-                if (nextDepth > 4) null else register(Resource(target, playlist,
-                    credentials && sameOrigin(upstream, target), nextDepth))
+    private fun writePlaylist(
+        exchange: HttpExchange, response: Response, routes: HlsRoutes,
+        target: HttpUrl, root: Boolean, sendCredentials: Boolean
+    ) {
+        val method = exchange.requestMethod
+        try {
+            val body = requireNotNull(response.body)
+            if (!response.header("Content-Encoding", "identity").equals("identity", true))
+                throw HlsRoutes.Rejected("CONTENT_ENCODING", 0)
+            if (body.contentLength() > HlsRoutes.MAX_BYTES) throw HlsRoutes.Rejected("SIZE", 0)
+            val bytes = upstreamRead {
+                val source = body.source()
+                if (source.request(HlsRoutes.MAX_BYTES + 1L)) throw HlsRoutes.Rejected("SIZE", 0)
+                source.readByteArray()
             }
+            val result = routes.rewrite(bytes, target, root, sendCredentials)
+            exchange.responseHeaders.set("Content-Type", "application/vnd.apple.mpegurl")
+            exchange.responseHeaders.set("Cache-Control", "no-store")
+            exchange.responseHeaders.set("Content-Length", result.size.toString())
+            exchange.sendResponseHeaders(200, if (method == "HEAD") -1 else result.size.toLong())
+            if (method != "HEAD") exchange.responseBody.write(result)
+        } catch (e: IllegalArgumentException) {
+            failure = (e as? UnsupportedPlayback)?.reason ?: PlaybackFailure.HLS
+            throw e
+        } catch (e: java.nio.charset.CharacterCodingException) {
+            failure = PlaybackFailure.HLS
+            throw e
         }
-        if (manifest == null) {
-            exchange.sendResponseHeaders(415, -1)
-            return
-        }
-        val bytes = manifest.toByteArray()
-        onAccepted()
-        exchange.responseHeaders.set("Content-Type", "application/vnd.apple.mpegurl")
-        exchange.responseHeaders.set("Cache-Control", "no-store")
-        exchange.responseHeaders.set("X-Content-Type-Options", "nosniff")
-        exchange.sendResponseHeaders(200, bytes.size.toLong())
-        exchange.responseBody.use { it.write(bytes) }
     }
 
-    private fun register(resource: Resource): String? = synchronized(paths) {
-        paths[resource]?.let { return@synchronized it }
-        if (paths.size >= MAX_ADAPTIVE_RESOURCES || closed.get()) return@synchronized null
-        val suffix = if (resource.playlist) "m3u8" else resource.url.encodedPath.substringAfterLast('.', "")
-            .lowercase().takeIf { it in segmentExtensions } ?: "ts"
-        val id = Base64.getUrlEncoder().withoutPadding().encodeToString(ByteArray(16).also(random::nextBytes))
-        val path = "$route/$id.$suffix"
-        paths[resource] = path
-        byPath[path] = resource
-        path
-    }
-
+    // Aggregate timings only. Never record request URLs, headers or media bytes.
     private fun writeResponse(exchange: HttpExchange, upstreamResponse: Response, requested: ByteRange?,
-                              onAccepted: () -> Unit) {
+                              resource: HlsRoutes.Resource?) {
         val status = upstreamResponse.code
+        if (!subtitle && (status == 401 || status == 403)) accessDenied = true
         if (status == 416) {
             upstreamResponse.header("Content-Range")?.takeIf(unsatisfiedRange::matches)?.let {
                 exchange.responseHeaders.set("Content-Range", it)
@@ -243,18 +250,31 @@ internal class ProgressivePlaybackRelay private constructor(
             last - first + 1
         } else headerLength
         val type = upstreamResponse.header("Content-Type")?.substringBefore(';')?.trim()?.lowercase()
-        if ((type != null && type !in mediaTypes && !(hls && type == "video/iso.segment")) || isAdaptivePath(upstreamResponse.request.url.encodedPath)) {
+        val accepted = if (subtitle) setOf("text/plain", "text/vtt", "application/x-subrip",
+            "text/x-ssa", "text/x-ass", "application/octet-stream") else if (routes != null) mediaTypes + setOf("text/vtt", "video/iso.segment", "audio/iso.segment") else mediaTypes
+        if ((type != null && type !in accepted) || isAdaptivePath(upstreamResponse.request.url.encodedPath)) {
             exchange.sendResponseHeaders(415, -1)
             return
         }
         val head = exchange.requestMethod == "HEAD"
         val source = body.source()
+        // Count upstream body failures only. A seek can close the local writer at any time.
+        fun <T> readMedia(block: () -> T): T = try {
+            upstreamRead(block)
+        } catch (error: IOException) {
+            if (!closed.get() && resource != null && !resource.playlist &&
+                resource.interruptedReads.incrementAndGet() >= 3) {
+                interrupted = true
+                failure = PlaybackFailure.INTERRUPTED
+            }
+            throw error
+        }
         // Inspect the beginning even when an upstream labels a manifest as application/octet-stream.
         if (!head && (status == 200 || contentRange?.startsWith("bytes 0-") == true)) {
-            val prefix = source.peek().use {
+            val prefix = readMedia { source.peek().use {
                 it.request(512)
                 it.readByteArray(minOf(512, it.buffer.size)).toString(Charsets.UTF_8)
-            }.trimStart { it.isWhitespace() || it == '\uFEFF' }
+            } }.trimStart { it.isWhitespace() || it == '\uFEFF' }
             if (prefix.startsWith('#') || prefix.startsWith('<') || prefix.startsWith("[playlist]", true)) {
                 exchange.sendResponseHeaders(415, -1)
                 return
@@ -267,22 +287,27 @@ internal class ProgressivePlaybackRelay private constructor(
         if (status == 206) response.set("Content-Range", contentRange)
         if (status == 206 || upstreamResponse.header("Accept-Ranges") == "bytes") response.set("Accept-Ranges", "bytes")
         if ((head || length == 0L) && length != null) response.set("Content-Length", length.toString())
-        onAccepted()
         exchange.sendResponseHeaders(status, if (head || length == 0L) -1 else length ?: 0)
         if (!head && length != 0L) {
-            exchange.responseBody.use { output ->
+            // The handler closes the exchange in finally. Closing a short fixed-length
+            // body first can leave the player socket open after an upstream read failure.
+            exchange.responseBody.let { output ->
                 val buffer = ByteArray(64 * 1024)
                 while (!closed.get()) {
-                    val count = source.read(buffer)
-                    if (count == -1) break
+                    val count = readMedia { source.read(buffer) }
+                    if (count == -1) {
+                        resource?.interruptedReads?.set(0)
+                        break
+                    }
                     output.write(buffer, 0, count)
+                    if (resource != null) hlsActivity = System.nanoTime()
                 }
             }
         }
     }
 
     private fun fail(exchange: HttpExchange) {
-        if (exchange.responseCode == -1) runCatching { exchange.sendResponseHeaders(502, -1) }
+        if (!closed.get() && exchange.responseCode == -1) runCatching { exchange.sendResponseHeaders(502, -1) }
     }
 
     override fun close() {
@@ -290,9 +315,9 @@ internal class ProgressivePlaybackRelay private constructor(
         expiration?.cancel(false)
         active.forEach(Call::cancel)
         // Stopping closes client sockets. Each handler closes its own exchange.
+        routes?.clear()
         server.stop(0)
         workers.shutdownNow()
-        synchronized(paths) { paths.clear(); byPath.clear() }
         slots.release()
     }
 
@@ -320,9 +345,6 @@ internal class ProgressivePlaybackRelay private constructor(
 
     companion object {
         private const val MAX_REDIRECTS = 5
-        private const val MAX_PLAYLIST_BYTES = 512L * 1024
-        private const val MAX_ADAPTIVE_RESOURCES = 4096
-        private val segmentExtensions = setOf("ts", "m4s", "mp4", "m4a", "m4v", "aac", "mp3", "ac3", "ec3")
         private val redirects = setOf(301, 302, 303, 307, 308)
         private val validRange = Regex("bytes=(?:[0-9]{1,19}-[0-9]{0,19}|-[0-9]{1,19})")
         private val partialRange = Regex("bytes ([0-9]{1,19})-([0-9]{1,19})/([0-9]{1,19}|\\*)")
@@ -356,28 +378,15 @@ internal class ProgressivePlaybackRelay private constructor(
             headers: Map<String, String>,
             cookies: (String) -> String,
             lifetime: Duration = Duration.ofHours(6),
-            client: OkHttpClient = productionClient
-        ): ProgressivePlaybackRelay = openScoped(url, headers, cookies, lifetime, client, false)
-
-        fun openHls(
-            url: String,
-            headers: Map<String, String>,
-            lifetime: Duration = Duration.ofHours(2),
-            client: OkHttpClient = productionClient
+            client: OkHttpClient = productionClient,
+            subtitle: Boolean = false,
+            hls: Boolean = false
         ): ProgressivePlaybackRelay {
-            require(headers.keys.none { it.equals("Cookie", true) || it.equals("Authorization", true) })
-            require(!lifetime.isZero && !lifetime.isNegative && lifetime <= Duration.ofHours(2))
-            return openScoped(url, headers, { "" }, lifetime, client, true)
-        }
-
-        private fun openScoped(url: String, headers: Map<String, String>, cookies: (String) -> String,
-                               lifetime: Duration, client: OkHttpClient, hls: Boolean): ProgressivePlaybackRelay {
             playbackOrigin(headers)
-            val upstream = url.toHttpUrlOrNull()?.takeIf { if (hls) isAdaptiveResourceUrl(it) else isResourceUrl(it) }
-                ?: throw IOException("Invalid media URL")
+            val upstream = url.toHttpUrlOrNull()?.takeIf { if (hls) HlsRoutes.valid(it) else isResourceUrl(it) } ?: throw IOException("Invalid media URL")
             if (!slots.tryAcquire()) throw IOException("Too many playback sessions")
             val relay = try {
-                ProgressivePlaybackRelay(upstream, headers.toMap(), cookies, lifetime, client, hls)
+                ProgressivePlaybackRelay(upstream, headers.toMap(), cookies, lifetime, client, subtitle, hls)
             } catch (e: IOException) {
                 slots.release()
                 throw e
@@ -420,9 +429,6 @@ internal class ProgressivePlaybackRelay private constructor(
 
         private fun isResourceUrl(url: HttpUrl): Boolean =
             url.username.isEmpty() && url.password.isEmpty() && !isAdaptivePath(url.encodedPath)
-
-        private fun isAdaptiveResourceUrl(url: HttpUrl): Boolean =
-            url.isHttps && url.username.isEmpty() && url.password.isEmpty() && url.fragment == null
 
         private fun sameOrigin(a: HttpUrl, b: HttpUrl): Boolean =
             a.scheme == b.scheme && a.host == b.host && a.port == b.port

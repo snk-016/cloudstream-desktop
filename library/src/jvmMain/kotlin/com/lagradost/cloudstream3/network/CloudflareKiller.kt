@@ -53,14 +53,19 @@ class CloudflareKiller : Interceptor {
         val cookieHeader = session?.cookieHeaderFor(request.url.toString())
             ?: savedCookies[host]?.entries?.joinToString("; ") { "${it.key}=${it.value}" }
         val requestToExecute = request.newBuilder().apply {
-            if (request.tag(DesktopCookieExchange::class.java) == null && !cookieHeader.isNullOrBlank()) header("Cookie", cookieHeader)
+            if (!cookieHeader.isNullOrBlank()) header("Cookie", cookieHeader)
             if (session != null && session.userAgent.isNotBlank()) header("User-Agent", session.userAgent)
         }.build()
 
         val response = chain.proceed(requestToExecute)
 
-        if (response.isDesktopChallenge() &&
-            request.tag(DesktopCookieExchange::class.java)?.crossedOrigin != true) {
+        val server = response.header("Server")?.lowercase().orEmpty()
+        val cfMitigated = response.header("cf-mitigated")?.lowercase().orEmpty()
+        val isCfBlocked = (response.code in ERROR_CODES && CLOUDFLARE_SERVERS.any { server.contains(it) })
+            || cfMitigated.contains("challenge")
+            || (response.code in ERROR_CODES && response.header("cf-ray") != null)
+
+        if (isCfBlocked) {
             response.close()
             println("[$TAG] Cloudflare challenge detected (${response.code}) on $host. Invalidating stale session and resolving...")
             WindowsWebViewSessionResolver.invalidateSession(host)
@@ -75,7 +80,7 @@ class CloudflareKiller : Interceptor {
                 WebViewResolver.webViewUserAgent = resolvedSession.userAgent
 
                 val retryReq = request.newBuilder().apply {
-                    if (request.tag(DesktopCookieExchange::class.java) == null && !cookieStr.isNullOrBlank()) header("Cookie", cookieStr)
+                    if (!cookieStr.isNullOrBlank()) header("Cookie", cookieStr)
                     if (resolvedSession.userAgent.isNotBlank()) header("User-Agent", resolvedSession.userAgent)
                 }.build()
                 return chain.proceed(retryReq)
@@ -84,11 +89,4 @@ class CloudflareKiller : Interceptor {
 
         return response
     }
-}
-
-internal fun Response.isDesktopChallenge(): Boolean {
-    val server = header("Server")?.lowercase().orEmpty()
-    return header("cf-mitigated")?.equals("challenge", ignoreCase = true) == true ||
-        (code in CloudflareKiller.ERROR_CODES &&
-            (header("cf-ray") != null || CloudflareKiller.CLOUDFLARE_SERVERS.any { server.contains(it) }))
 }

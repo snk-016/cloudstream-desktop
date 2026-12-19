@@ -42,8 +42,34 @@ cs_wv2_*
 *.log
 __pycache__/
 
-# Locally assembled release and profile exports
-/release/
-repositories.json
-plugins.json
-!tools/provider-builder/**/plugins.json
+# Keep local project records and release staging outside the source tree
+/AGENTS.md
+/docs/acceptance/
+/docs/AI_HANDOFF.md
+/docs/PROJECT_STATUS.md
+/docs/ROADMAP.md
+/docs/PUBLICATION_INVENTORY.md
+/tools/experimental-player/
+/tools/release/sandbox/
+/qualification/
+/profiles/
+/dist/
+/release-assets/
+*.tar
+*.tgz
+*.7z
+*.jfr
+*.hprof
+*.dmp
+*.dpapi
+*.kdbx
+*.p8
+*.p7b
+*.pbes2
+*.enc
+*.db
+*.sqlite*
+*.bak
+*.trace
+*.mp4
+!/desktopApp/src/jvmMain/resources/player-check.mp4

@@ -1,6 +1,5 @@
 package com.lagradost.cloudstream4.ui.extensions
 
-import com.lagradost.cloudstream4.ui.providersettings.ProviderSettingsButton
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
@@ -257,6 +256,12 @@ fun ExtensionsScreen(
                                 addRepoErrorMessage = null
                                 viewModel.onAction(ExtensionsAction.SetRepositoryDialog(null))
                                 showAddRepoDialog = true
+                            },
+                            onSelectSuggested = { url ->
+                                newRepoUrlInput = url
+                                addRepoErrorMessage = null
+                                viewModel.onAction(ExtensionsAction.SetRepositoryDialog(null))
+                                showAddRepoDialog = true
                             }
                         )
                     } else if (allPlugins.isEmpty()) {
@@ -322,6 +327,12 @@ fun ExtensionsScreen(
                         TvEmptyCoreOnboardingState(
                             onAddRepository = {
                                 newRepoUrlInput = ""
+                                addRepoErrorMessage = null
+                                viewModel.onAction(ExtensionsAction.SetRepositoryDialog(null))
+                                showAddRepoDialog = true
+                            },
+                            onSelectSuggested = { url ->
+                                newRepoUrlInput = url
                                 addRepoErrorMessage = null
                                 viewModel.onAction(ExtensionsAction.SetRepositoryDialog(null))
                                 showAddRepoDialog = true
@@ -421,6 +432,47 @@ fun ExtensionsScreen(
                             singleLine = true,
                             textStyle = TextStyle(color = if (isLoading) CsColors.grayTextColor else Color.White, fontSize = 13.sp),
                             cursorBrush = SolidColor(Color.White)
+                        )
+                    }
+
+                    // Suggested Community Repositories quick-fill chips
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Text(
+                        text = "Suggested Community Repositories:",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = CsColors.grayTextColor
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        TvChip(
+                            text = "Re-3arabi (Desktop Community)",
+                            selected = false,
+                            onClick = {
+                                if (!isLoading) {
+                                    newRepoUrlInput = DesktopRepositoryManager.SUGGESTED_REPOSITORIES.firstOrNull()?.url ?: ""
+                                    addRepoErrorMessage = null
+                                    if (addDialogState?.error != null) {
+                                        viewModel.onAction(ExtensionsAction.SetRepositoryDialog(null))
+                                    }
+                                }
+                            }
+                        )
+                        TvChip(
+                            text = "Official Community",
+                            selected = false,
+                            onClick = {
+                                if (!isLoading) {
+                                    newRepoUrlInput = DesktopRepositoryManager.SUGGESTED_REPOSITORIES.getOrNull(1)?.url ?: ""
+                                    addRepoErrorMessage = null
+                                    if (addDialogState?.error != null) {
+                                        viewModel.onAction(ExtensionsAction.SetRepositoryDialog(null))
+                                    }
+                                }
+                            }
                         )
                     }
 
@@ -901,7 +953,6 @@ private fun TvExtensionCard(
                         onClick = onInstall
                     )
                 } else if (plugin.downloadLocation != null) {
-                    ProviderSettingsButton(plugin.downloadLocation, plugin.info.name)
                     if (plugin.info.hasUpdate && canInstall) {
                         TvButton(
                             text = if (integrity == PackageIntegrity.Missing) "Review unverified update" else "Update",
@@ -1061,6 +1112,7 @@ private fun TvLoadingState(text: String) {
 @Composable
 private fun TvEmptyCoreOnboardingState(
     onAddRepository: () -> Unit,
+    onSelectSuggested: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     Box(
@@ -1099,7 +1151,7 @@ private fun TvEmptyCoreOnboardingState(
             Spacer(modifier = Modifier.height(8.dp))
 
             Text(
-                text = "Enter a repository URL to discover, install, and update community extensions.",
+                text = "CloudStream Desktop is an empty-core media application with zero bundled content providers.\n\nTo discover, install, and update community extensions, add an external repository.",
                 fontSize = 13.sp,
                 color = CsColors.grayTextColor,
                 lineHeight = 18.sp,
@@ -1114,6 +1166,38 @@ private fun TvEmptyCoreOnboardingState(
                 onClick = onAddRepository
             )
 
+            Spacer(modifier = Modifier.height(22.dp))
+
+            Text(
+                text = "Suggested Community Repositories:",
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = CsColors.grayTextColor
+            )
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                TvChip(
+                    text = "Re-3arabi (Desktop)",
+                    selected = false,
+                    onClick = {
+                        val url = DesktopRepositoryManager.SUGGESTED_REPOSITORIES.firstOrNull()?.url ?: ""
+                        onSelectSuggested(url)
+                    }
+                )
+                TvChip(
+                    text = "Official Community",
+                    selected = false,
+                    onClick = {
+                        val url = DesktopRepositoryManager.SUGGESTED_REPOSITORIES.getOrNull(1)?.url ?: ""
+                        onSelectSuggested(url)
+                    }
+                )
+            }
         }
     }
 }

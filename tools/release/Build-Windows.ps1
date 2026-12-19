@@ -1,75 +1,152 @@
-param([ValidateSet('Checker','Image','Installer','All')][string]$Stage='All')
+# SPDX-License-Identifier: GPL-3.0-only
+# Preserve the per-user upgrade identity published in v1.0.0.
+param([Parameter(Mandatory)][string]$Jdk,[Parameter(Mandatory)][string]$Wix)
 $ErrorActionPreference='Stop'
-$root=(Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
-$output=Join-Path $root 'build\release'
-$imageRoot=Join-Path $output 'image'
-$image=Join-Path $imageRoot 'CloudStream Desktop'
-$assets=Join-Path $output 'artifacts'
-$msi=Join-Path $assets 'CloudStream-Desktop-1.0.0-windows-x64.msi'
-$compiler=Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
-$jpackage=Join-Path $env:JAVA_HOME 'bin\jpackage.exe'
-$icon=Join-Path $root 'desktopApp\src\desktop-icons\icon-windows.ico'
-$identity=Join-Path $output 'InstallerIdentity.cs'
-New-Item -ItemType Directory -Path $output -Force | Out-Null
+Set-Location $PSScriptRoot
+$env:Path="$Wix;$Jdk\bin;$env:SystemRoot\System32;$env:SystemRoot"
+$version=(Select-String '^desktopVersion=' gradle.properties).Line.Split('=')[1]
+if ($version -notmatch '^\d+\.\d+\.\d+$') {throw 'Invalid version'}
+foreach ($notice in @('LICENSE','SOURCE-ACCESS.md','licenses\THIRD_PARTY_NOTICES.md','PLAYER-NOTICES.md',
+    'licenses\Temurin-NOTICE.txt','native-licenses\WiX-3.11.2-MS-RL.txt','native-licenses\MuJS-ISC.txt',
+    'native-licenses\Player-dependencies.txt','native-licenses\LGPL-3.0.txt','native-licenses\mpv-Copyright','native-licenses\FFmpeg-LICENSE.md',
+    'native-licenses\subrandr-MPL-2.0.txt','native-licenses\LuaJIT-COPYRIGHT',
+    'player\LICENSE.LGPL','player\LICENSE.txt','player\NOTICE.txt')) {
+    $file = Get-Item -LiteralPath "$PSScriptRoot\input\resources\$notice" -ErrorAction Stop
+    if ($file.PSIsContainer -or $file.Length -eq 0) { throw "Invalid notice $notice" }
+}
+function Invoke-Checked([string]$exe,[string[]]$options) {
+    & $exe @options
+    if ($LASTEXITCODE) {throw "Tool failed ($LASTEXITCODE) $exe"}
+}
+$dest="$PSScriptRoot\artifacts"
+$null=New-Item -Type Directory $dest
+$icon="$PSScriptRoot\icon-windows.ico"
+$pack="$Jdk\bin\jpackage.exe"
+$compiler="$env:SystemRoot\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+& "$PSScriptRoot\Build-CloudStreamWebViewBridge.ps1" -OutputDirectory "$PSScriptRoot\input\resources\webview2" -SdkPackage "$PSScriptRoot\sdk.nupkg"
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$skiko=Get-Item 'input\skiko-awt-runtime-windows-x64-*.jar'
+$zip=[IO.Compression.ZipFile]::OpenRead($skiko.FullName)
+try {
+    foreach($entry in 'skiko-windows-x64.dll','skiko-windows-x64.dll.sha256','icudtl.dat'){
+        [IO.Compression.ZipFileExtensions]::ExtractToFile($zip.GetEntry($entry),"$PSScriptRoot\input\$entry")
+    }
+} finally { $zip.Dispose() }
+if ((Get-FileHash input\skiko-windows-x64.dll).Hash -ne (Get-Content input\skiko-windows-x64.dll.sha256 -Raw).Trim()) {
+    throw 'Skiko native payload hash mismatch'
+}
+foreach($kind in 'portable','msi') {
+    $name=if($kind -eq 'portable'){'CloudStream'}else{'CloudStream Desktop'}
+    Copy-Item "$kind.jar" 'input\desktopApp-jvm.jar' -Force
+    $argsList=@('--type','app-image','--name',$name,'--app-version',$version,'--vendor','snk-016',
+        '--dest',$kind,'--icon',$icon,'--input','input','--main-jar','desktopApp-jvm.jar',
+        '--main-class','com.lagradost.cloudstream4.MainKt','--java-options','-Dcompose.application.resources.dir=$APPDIR\resources',
+        '--java-options','-Dcompose.application.configure.swing.globals=true','--java-options','-Dskiko.library.path=$APPDIR',
+        '--java-options','--enable-native-access=ALL-UNNAMED')
+    if ($kind -eq 'portable') {
+        $argsList+=@('--add-modules','java.desktop,java.net.http,jdk.httpserver,jdk.crypto.ec,jdk.unsupported,java.management,java.sql,java.naming,jdk.unsupported.desktop')
+    } else { $argsList+=@('--runtime-image',"$PSScriptRoot\portable\CloudStream\runtime") }
+    Invoke-Checked $pack $argsList
+}
+# Work only on new jpackage output. Reject a different JDK runtime before filtering.
+$expected=Get-Content Windows-runtime.sha256
+if ($expected.Count -ne 49) { throw 'Unexpected Microsoft runtime inventory' }
+foreach ($kind in 'portable\CloudStream','msi\CloudStream Desktop') {
+    $bin="$kind\runtime\bin"
+    $files=Get-ChildItem $bin -File | Where-Object Name -Match '^(api-ms-|ucrtbase|msvcp|vcruntime)'
+    $inventory=@($files | ForEach-Object { (Get-FileHash $_.FullName).Hash+'  '+$_.Name })
+    if (Compare-Object $expected $inventory) { throw "Runtime drift in $kind" }
+    $stash=New-Item -Type Directory -Path ("excluded-"+($kind.Split('\')[0]))
+    foreach ($file in $files) { Move-Item -LiteralPath $file.FullName -Destination $stash.FullName }
+}
 
-function Build-Checker([string]$destination,[string]$digest) {
-    ('internal static class InstallerIdentity { internal const string Sha256 = "' + $digest + '"; }') |
-        Set-Content -LiteralPath $identity -Encoding ASCII
-    $source=Join-Path $PSScriptRoot 'Prerequisites.cs'
-    & $compiler /nologo /target:winexe /platform:x64 /optimize+ "/win32icon:$icon" "/out:$destination" /reference:System.Windows.Forms.dll /reference:System.Drawing.dll $source $identity
-    if ($LASTEXITCODE -ne 0) { throw 'Prerequisite checker compilation failed.' }
+# Inject native Windows Installer searches before LaunchConditions, including /qn and updater installs.
+Invoke-Checked "$Jdk\bin\jmod.exe" @('extract','--dir','template',"$Jdk\jmods\jdk.jpackage.jmod")
+$template=Get-Content 'template\classes\jdk\jpackage\internal\resources\main.wxs' -Raw
+$marker='<Media Id="1"'
+if (!$template.Contains($marker)) { throw 'Unrecognized jpackage WiX template' }
+$checks=@'
+    <Property Id="CSBUILD">
+      <RegistrySearch Id="CSBUILDNumber" Root="HKLM" Win64="yes" Type="raw"
+        Key="SOFTWARE\Microsoft\Windows NT\CurrentVersion" Name="CurrentBuildNumber"/>
+    </Property>
+    <Property Id="CSVC">
+      <RegistrySearch Id="CSVCInstalled" Root="HKLM" Win64="yes" Type="raw"
+        Key="SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64" Name="Installed"/>
+    </Property>
+'@
+foreach ($name in 'msvcp140','vcruntime140','vcruntime140_1','ucrtbase') {
+    # MSI also compares language on equal versions. Use the preceding version as a strict lower bound.
+    $minimum=if ($name -eq 'ucrtbase') { '' } else { 'MinVersion="14.40.33809.65535"' }
+    $checks+=@"
+    <Property Id="CS$($name.ToUpperInvariant())">
+      <DirectorySearch Id="Dir$name" Path="[WindowsFolder]System32" Depth="0">
+        <FileSearch Id="Find$name" Name="$name.dll" $minimum />
+      </DirectorySearch>
+    </Property>
+"@
 }
-if ($Stage -in 'All','Checker') { Build-Checker (Join-Path $output 'Prerequisites.exe') '' }
-if ($Stage -in 'All','Image') {
-    $base=Join-Path $root 'build\windows\desktopApp\compose\binaries\main\app\CloudStream'
-    & python (Join-Path $PSScriptRoot 'package-image.py') windows $base $root $imageRoot
-    if ($LASTEXITCODE -ne 0) { throw 'Windows portable image assembly failed.' }
-}
-if ($Stage -in 'All','Installer') {
-    foreach ($dir in @($env:WIX,$env:WIX_BIN)) {
-        if ($dir) {
-            foreach ($candidate in @($dir,(Join-Path $dir 'bin'))) {
-                if (Test-Path (Join-Path $candidate 'candle.exe')) { $env:PATH="$candidate;$env:PATH" }
-            }
+$checks+=@'
+    <Condition Message="Windows 10 build 19044 or later x64 is required.">
+      Installed OR (VersionNT64 AND CSBUILD &gt;= 19044)
+    </Condition>
+    <Condition Message="Install Microsoft Visual C++ x64 14.40.33810.0 or later from https://aka.ms/vc14/vc_redist.x64.exe and check Windows Update.">
+      Installed OR (CSVC = "#1" AND CSMSVCP140 AND CSVCRUNTIME140 AND CSVCRUNTIME140_1 AND CSUCRTBASE)
+    </Condition>
+'@
+$null=New-Item -Type Directory overrides
+$template.Replace($marker,$checks+$marker) | Set-Content overrides\main.wxs -Encoding UTF8
+
+Invoke-Checked $pack @('--type','msi','--resource-dir',"$PSScriptRoot\overrides",'--app-image','msi\CloudStream Desktop','--name','CloudStream Desktop',
+    '--app-version',$version,'--vendor','snk-016','--dest',$dest,'--win-per-user-install','--win-menu',
+    '--win-menu-group','CloudStream Desktop','--win-shortcut','--win-upgrade-uuid','85cf160c-b26f-4076-b922-eef58f253c63',
+    '--install-dir','CloudStream Desktop','--license-file',"$PSScriptRoot\input\resources\LICENSE",
+    '--description','Unofficial community CloudStream desktop adaptation')
+$msi="$dest\CloudStream-windows-x64.msi"
+Move-Item "$dest\CloudStream Desktop-$version.msi" $msi
+# jpackage schedules removal before InstallInitialize. Include it in the rollback transaction.
+function Set-UpgradeSequence([string]$databasePath) {
+    $engine=New-Object -ComObject WindowsInstaller.Installer
+    $db=$engine.OpenDatabase($databasePath,1)
+    try {
+        function Get-SequenceNumber([string]$action) {
+            $query=$db.OpenView("SELECT `Sequence` FROM `InstallExecuteSequence` WHERE `Action`='$action'")
+            [void]$query.Execute()
+            $row=$query.Fetch()
+            $value=$row.IntegerData(1)
+            [void]$query.Close()
+            return $value
         }
+        if ((Get-SequenceNumber InstallInitialize) -ne 1500 -or (Get-SequenceNumber ProcessComponents) -ne 1600) {
+            throw 'Unexpected MSI action sequence'
+        }
+        $query=$db.OpenView("UPDATE `InstallExecuteSequence` SET `Sequence`=1501 WHERE `Action`='RemoveExistingProducts'")
+        [void]$query.Execute()
+        [void]$query.Close()
+        if ((Get-SequenceNumber RemoveExistingProducts) -ne 1501) {throw 'Upgrade sequence was not set'}
+        [void]$db.Commit()
+    } finally {
+        [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($db)
+        [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($engine)
     }
-    if (!(Get-Command candle.exe -ErrorAction SilentlyContinue) -or !(Get-Command light.exe -ErrorAction SilentlyContinue)) {
-        throw 'WiX 3 build tools are required for jpackage MSI assembly.'
-    }
-    if ((Test-Path $msi) -or (Test-Path (Join-Path $assets 'CloudStream Desktop-1.0.0.msi'))) {
-        throw 'Use a fresh release output directory.'
-    }
-    $jvmLauncher=Join-Path $image 'CloudStream Desktop JVM.exe'
-    if (!(Test-Path -LiteralPath $jvmLauncher)) {
-        Move-Item -LiteralPath (Join-Path $image 'CloudStream Desktop.exe') -Destination $jvmLauncher
-        Copy-Item -LiteralPath (Join-Path $image 'app\CloudStream Desktop.cfg') -Destination (Join-Path $image 'app\CloudStream Desktop JVM.cfg')
-    }
-    Build-Checker (Join-Path $image 'CloudStream Desktop.exe') ''
-    Build-Checker (Join-Path $image 'app\resources\Prerequisites.exe') ''
-    # The supported Windows editions provide their own UCRT and API-set forwarders.
-    # Use Microsoft's centrally serviced x64 v14 runtime for the remaining C++ imports.
-    $runtime=Join-Path $image 'runtime\bin'
-    $systemRuntimePattern='^(api-ms-win-(core|crt)-.+|msvcp140|vcruntime140(_1)?|ucrtbase)\.dll$'
-    Get-ChildItem -LiteralPath $runtime -File | Where-Object Name -match $systemRuntimePattern |
-        Remove-Item
-    if (Get-ChildItem -LiteralPath $image -Recurse -File | Where-Object Name -match $systemRuntimePattern) {
-        throw 'A Microsoft system runtime binary remains in the public image.'
-    }
-    New-Item -ItemType Directory -Path $assets -Force | Out-Null
-    # jpackage 17 includes the vendor in the per-version ProductCode derivation.
-    # Keep this vendor and UpgradeCode stable for future public releases.
-    $arguments=@('--type','msi','--app-image',$image,'--name','CloudStream Desktop','--app-version','1.0.0',
-        '--vendor','snk-016','--dest',$assets,'--win-per-user-install','--win-menu',
-        '--win-menu-group','CloudStream Desktop (Public)','--win-shortcut','--win-upgrade-uuid','85cf160c-b26f-4076-b922-eef58f253c63',
-        '--install-dir','CloudStream Desktop','--license-file',(Join-Path $root 'LICENSE'),
-        '--description','Unofficial community CloudStream desktop adaptation')
-    & $jpackage @arguments
-    if ($LASTEXITCODE -ne 0) { throw 'MSI assembly failed.' }
-    Move-Item -LiteralPath (Join-Path $assets 'CloudStream Desktop-1.0.0.msi') -Destination $msi
-    $packageCode=[Guid]::NewGuid().ToString('B').ToUpperInvariant()
-    & "$env:WINDIR\System32\cscript.exe" //nologo (Join-Path $PSScriptRoot 'Set-PublicInstallerIdentity.vbs') $msi $packageCode
-    if ($LASTEXITCODE -ne 0) { throw 'Public installer identity authoring failed.' }
-    Build-Checker (Join-Path $assets 'CloudStream-Desktop-1.0.0-Setup.exe') (Get-FileHash -LiteralPath $msi).Hash
-    & python (Join-Path $PSScriptRoot 'archive.py') windows $image (Join-Path $assets 'CloudStream-Desktop-1.0.0-windows-x64.zip')
-    if ($LASTEXITCODE -ne 0) { throw 'Windows archive verification failed.' }
 }
+Set-UpgradeSequence $msi
+[GC]::Collect()
+[GC]::WaitForPendingFinalizers()
+$digest=(Get-FileHash $msi).Hash
+"internal static class InstallerIdentity { internal const string Sha256 = ""$digest""; internal const string Version = ""$version""; }" |
+    Set-Content InstallerIdentity.cs -Encoding ASCII
+Invoke-Checked $compiler @('/nologo','/target:winexe','/platform:x64','/optimize+',"/win32icon:$icon",
+    "/out:$dest\CloudStream-Desktop-$version-Setup.exe", "/resource:$msi,Application.msi",
+    '/reference:System.Windows.Forms.dll','/reference:System.Drawing.dll','Prerequisites.cs','InstallerIdentity.cs')
+
+# Same detection UI in the portable archive, with no embedded installer.
+Invoke-Checked $compiler @('/nologo','/target:winexe','/platform:x64','/optimize+',"/win32icon:$icon",
+    '/out:portable\CloudStream\Check requirements.exe',
+    '/reference:System.Windows.Forms.dll','/reference:System.Drawing.dll','Prerequisites.cs','InstallerIdentity.cs')
+@'
+Before starting CloudStream.exe, run Check requirements.exe.
+Windows 10 build 19044 or later x64 supplies Universal CRT through Windows Update.
+Install or repair Microsoft Visual C++ x64 14.40.33810.0 or newer, then choose Recheck.
+https://aka.ms/vc14/vc_redist.x64.exe
+'@ | Set-Content 'portable\CloudStream\README-Windows.txt' -Encoding ASCII

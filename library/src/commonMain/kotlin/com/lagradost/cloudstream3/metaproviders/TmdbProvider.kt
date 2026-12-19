@@ -23,7 +23,7 @@ import com.lagradost.cloudstream3.TvSeriesLoadResponse
 import com.lagradost.cloudstream3.TvSeriesSearchResponse
 import com.lagradost.cloudstream3.TvType
 import com.lagradost.cloudstream3.addDate
-import com.lagradost.cloudstream3.app
+import com.lagradost.cloudstream3.network.TmdbAccess
 import com.lagradost.cloudstream3.newEpisode
 import com.lagradost.cloudstream3.newHomePageResponse
 import com.lagradost.cloudstream3.newMovieLoadResponse
@@ -50,7 +50,7 @@ data class TmdbLink(
     @JsonProperty("movieName") @SerialName("movieName") val movieName: String? = null,
 )
 
-open class TmdbProvider : MainAPI() {
+open class TmdbProvider(private val access: TmdbAccess = TmdbAccess()) : MainAPI() {
     // This should always be false, but might as well make it easier for forks
     open val includeAdult = false
 
@@ -63,9 +63,6 @@ open class TmdbProvider : MainAPI() {
 
     override val hasMainPage = true
     override val providerType = ProviderType.MetaProvider
-
-    private val tmdbApiKey = System.getenv("CLOUDSTREAM_TMDB_API_KEY")?.trim().orEmpty()
-    private val tmdbApiUrl = "https://api.themoviedb.org/3"
 
     @Serializable
     data class TmdbIds(
@@ -244,18 +241,7 @@ open class TmdbProvider : MainAPI() {
     }
 
     private suspend fun getApi(path: String, extraParams: Map<String, String> = emptyMap()): String {
-        val params = buildMap {
-            put("api_key", tmdbApiKey)
-            putAll(extraParams)
-        }
-        return try {
-            app.get(url = "$tmdbApiUrl$path", params = params).text
-        } catch (cancelled: kotlinx.coroutines.CancellationException) {
-            throw cancelled
-        } catch (_: Exception) {
-            // The request URL can contain the application key.
-            throw IllegalStateException("TMDB catalog request failed")
-        }
+        return access.fetch(path, extraParams)
     }
 
     private fun TmdbSearchResult.toSearchResponse() = if (isTv) {

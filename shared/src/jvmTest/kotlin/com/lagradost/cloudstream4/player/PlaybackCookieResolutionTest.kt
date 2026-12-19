@@ -68,7 +68,7 @@ class PlaybackCookieResolutionTest {
         assertTrue(unsupported.message.contains("supported progressive"))
         for (format in listOf(null, ExtractorLinkType.M3U8, ExtractorLinkType.DASH)) {
             val result = manager.launch(item, format) as ExternalPlayerLaunchResult.Error
-            assertTrue(result.message.contains(if (format == null) "Custom player executable path" else "supported progressive"))
+            assertTrue(result.message.contains("Custom player executable path"))
         }
         manager.updateConfig(config.copy(passHttpHeaders = false))
         val disabled = manager.launch(invalid, ExtractorLinkType.VIDEO) as ExternalPlayerLaunchResult.Error

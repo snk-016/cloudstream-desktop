@@ -330,7 +330,7 @@ class ProgressiveSearchTest {
 
         assertFalse(vm.state.isSearching)
         assertTrue(vm.state.results.isEmpty())
-        assertEquals(null, vm.state.errorMessage) // Empty results use the normal empty-state UI, not the error UI.
+        assertEquals(null, vm.state.errorMessage)
 
         vm.dispose()
     }
@@ -398,5 +398,57 @@ class ProgressiveSearchTest {
         assertEquals(3, vm.state.results.size)
 
         vm.dispose()
+    }
+
+    @Test
+    fun historyRequiresIntent() {
+        val api = ControlledDelaySearchApi("History")
+        registerApi(api)
+        val vm = SearchViewModel(scope = scope, ioDispatcher = Dispatchers.Default)
+        vm.onQueryChange("te")
+        awaitCondition { !vm.state.isSearching }
+        vm.onQueryChange("test")
+        vm.onQueryChange("tes")
+        vm.onQueryChange("  فيلم  Movie ")
+        awaitCondition { !vm.state.isSearching }
+        assertTrue(vm.state.searchHistory.isEmpty())
+        assertEquals("  فيلم  Movie ", vm.state.query)
+        vm.executeSearch()
+        vm.addHistoryQuery("فيلم  movie")
+        assertEquals(1, vm.state.searchHistory.size)
+        vm.onQueryChange("")
+        assertTrue(vm.state.results.isEmpty())
+        vm.dispose()
+    }
+
+    @Test
+    fun failuresAreDistinctFromSuccessfulEmptyAndPartialSearches() {
+        val offline = ControlledDelaySearchApi("Offline", shouldThrow = true,
+            exceptionToThrow = java.net.ConnectException("sensitive"))
+        val broken = ControlledDelaySearchApi("Broken", shouldThrow = true)
+        listOf(offline, broken, ControlledDelaySearchApi("Empty")).forEach(::registerApi)
+        val vm = SearchViewModel(scope = scope, ioDispatcher = Dispatchers.Default)
+        vm.executeSearch("query")
+        awaitCondition { !vm.state.isSearching }
+        assertTrue(vm.state.partialMessage?.contains("2 of 3") == true)
+        assertEquals(null, vm.state.errorMessage)
+        vm.selectApi(offline)
+        awaitCondition { !vm.state.isSearching }
+        assertEquals("Network request failed or timed out.", vm.state.errorMessage)
+        vm.selectApi(broken)
+        awaitCondition { !vm.state.isSearching }
+        assertEquals("Provider search failed.", vm.state.errorMessage)
+        vm.clear()
+        assertEquals(null, vm.state.partialMessage)
+        vm.dispose()
+    }
+
+    @Test
+    fun onlyExplicitSeasonMarkersScopeMatches() {
+        fun season(title: String) = ProviderAvailabilityMatch("Lab", "Lab",
+            DesktopLibrarySearchResponse(name = title, url = "fixture", apiName = "Lab", type = TvType.TvSeries)).seasonLabel
+        assertEquals(null, season("Movie 2"))
+        assertEquals("Season 2", season("Series الموسم 2"))
+        assertEquals("Season 03", season("Series S03"))
     }
 }

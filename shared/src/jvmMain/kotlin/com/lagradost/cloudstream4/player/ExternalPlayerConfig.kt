@@ -50,8 +50,14 @@ data class ExternalPlayerConfig(
     val customExecutablePath: String = "",
     val customArgumentsTemplate: String = "{url}",
     val downloadSubtitles: Boolean = true,
-    val passHttpHeaders: Boolean = true
+    val passHttpHeaders: Boolean = true,
+    val internalWindows: Boolean = false
 ) {
+    val useInternal: Boolean
+        get() = internalWindows && System.getProperty("os.name").startsWith("Windows")
+
+    val playbackLabel: String get() = if (useInternal) "Internal (experimental)" else playerType.displayName
+
     companion object {
         const val PREF_KEY = "external_player_config_v1"
 

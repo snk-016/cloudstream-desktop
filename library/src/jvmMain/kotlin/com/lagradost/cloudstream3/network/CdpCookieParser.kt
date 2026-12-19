@@ -18,13 +18,7 @@ object CdpCookieParser {
     /**
      * Parses the JSON node returned by CDP Storage.getCookies into an explicit ParseResult.
      */
-    fun parseCdpCookiesResult(cookieRes: JsonNode?, targetHost: String): ParseResult =
-        parse(cookieRes, targetHost, requireScope = false)
-
-    internal fun parseObservation(cookieRes: JsonNode?, targetHost: String): ParseResult =
-        parse(cookieRes, targetHost, requireScope = true)
-
-    private fun parse(cookieRes: JsonNode?, targetHost: String, requireScope: Boolean): ParseResult {
+    fun parseCdpCookiesResult(cookieRes: JsonNode?, targetHost: String): ParseResult {
         if (cookieRes == null) {
             return ParseResult.Failure("Null CDP response object")
         }
@@ -50,10 +44,6 @@ object CdpCookieParser {
 
         for (item in cookiesArray) {
             try {
-                if (item.hasNonNull("partitionKey") || item.path("partitionKeyOpaque").asBoolean()) continue
-                if (requireScope && (!item.path("value").isTextual || !item.path("path").asText().startsWith('/') ||
-                    !item.path("secure").isBoolean || !item.path("httpOnly").isBoolean ||
-                    !item.path("session").isBoolean)) continue
                 val nameNode = item.get("name")
                 if (nameNode == null || !nameNode.isTextual) continue
                 val name = nameNode.asText()
@@ -129,10 +119,6 @@ object CdpCookieParser {
                 } else {
                     null // Unknown state
                 }
-
-                if (requireScope && (name.isBlank() || name.any { it <= ' ' || it in ";=," || it.code == 127 } ||
-                    value.any { it < ' ' || it == ';' || it.code == 127 } ||
-                    path.any { it < ' ' || it.code == 127 })) continue
 
                 val domain = rawDomain.trimStart('.')
                 val hostMatches = cleanTargetHost == domain || cleanTargetHost.endsWith(".$domain")

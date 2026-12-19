@@ -276,8 +276,8 @@ class RepositoryLifecycleTest {
 
         val repo = RepositoryInfo(
             iconUrl = null,
-            name = "Duplicate fixture",
-            url = "https://fixture.invalid/duplicate/repo.json",
+            name = "Official Providers",
+            url = "https://raw.githubusercontent.com/recloudstream/extensions/refs/heads/master/repo.json",
             description = "Duplicate test"
         )
 

@@ -1,8 +1,8 @@
 package android.webkit
 
 import com.fasterxml.jackson.annotation.JsonIgnore
-import com.lagradost.cloudstream3.network.WindowsWebViewSessionResolver
 
+import com.lagradost.cloudstream3.network.WindowsWebViewSessionResolver
 import java.math.BigInteger
 import java.net.URI
 import java.time.ZoneId
@@ -90,58 +90,13 @@ open class CookieManager {
 
         @JsonIgnore
         fun isExpired(): Boolean {
-            if (expiresAt == -1L) return false
-            return System.currentTimeMillis() >= expiresAt
+            if (expiresAt <= 0L) return false
+            return System.currentTimeMillis() > expiresAt
         }
     }
 
     private val cookieStore = ConcurrentHashMap<CookieKey, CookieEntry>()
     private val storeLock = ReentrantLock()
-
-    // Every browser capture reserves its sequence before leaving the JVM. A deleted key
-    // retains only its revision so a delayed publication cannot recreate its value.
-    private var sequence = 0L
-    private var clearedAt = 0L
-    private val revisions = mutableMapOf<CookieKey, Long>()
-    internal var onMutation: ((String?, Set<CookieKey>) -> Unit)? = null
-    internal var onClear: (() -> Unit)? = null
-
-    internal fun <T> transaction(action: () -> T): T {
-        initializeSessionStore()
-        return storeLock.withLock(action)
-    }
-    internal fun nextRevision(): Long = storeLock.withLock { ++sequence }
-
-    internal fun entries(keys: Collection<CookieKey>): List<CookieEntry> = storeLock.withLock {
-        keys.mapNotNull { cookieStore[it]?.takeUnless(CookieEntry::isExpired) }
-    }
-
-    internal fun changedSince(keys: Collection<CookieKey>, capture: Long): Boolean =
-        clearedAt > capture || keys.any { (revisions[it] ?: 0L) > capture }
-
-    private fun write(key: CookieKey, entry: CookieEntry?, revision: Long) {
-        revisions[key] = revision
-        if (entry == null || entry.isExpired()) cookieStore.remove(key) else cookieStore[key] = entry
-    }
-
-    internal fun reconcile(owner: String, previous: Set<CookieKey>, fresh: List<CookieEntry>,
-                           capture: Long, bootstrap: Boolean, writeRevision: Long = capture): List<CookieEntry> = storeLock.withLock {
-        val incoming = fresh.filter { matchesDomain(owner, it) }.associateBy { it.key }
-        val keys = previous + incoming.keys
-        for (key in keys) {
-            val last = revisions[key] ?: 0L
-            // Unticketed SDK callers may initialize untouched keys. Only a capture
-            // started by the host can supersede an observed mutation or tombstone.
-            if (capture >= clearedAt && last <= capture && (!bootstrap || last == 0L)) {
-                write(key, incoming[key], writeRevision)
-            }
-        }
-        entries(keys)
-    }
-
-    private fun initializeSessionStore() {
-        if (this === instance) WindowsWebViewSessionResolver.initialize()
-    }
 
     private fun extractHost(url: String?): String? {
         if (url.isNullOrBlank()) return null
@@ -169,7 +124,7 @@ open class CookieManager {
             } else {
                 url
             }
-            URI(cleanUrl).rawPath?.ifBlank { "/" } ?: "/"
+            URI(cleanUrl).path?.ifBlank { "/" } ?: "/"
         } catch (_: Throwable) {
             "/"
         }
@@ -220,87 +175,58 @@ open class CookieManager {
 
     open fun getCookie(url: String?): String? {
         if (url.isNullOrBlank()) return null
-        return transaction { cookieHeaderAt(url, System.currentTimeMillis()) }
-    }
-
-    internal fun cookieHeaderAt(url: String, now: Long): String? {
-        cookieStore.entries.removeIf { it.value.isExpiredAt(now) }
-        return cookieHeaderFor(url, cookieStore.values, now)
-    }
-
-    internal fun cookieRevision(key: CookieKey): Long? = revisions[key]
-
-    internal fun scopedCookieRevisions(host: String, names: Set<String>, now: Long): Map<CookieEntry, Long> =
-        cookieStore.values.asSequence()
-            .filter { it.name in names && !it.isExpiredAt(now) && matchesDomain(host, it) }
-            .associate { it.copy(value = "") to revisions.getValue(it.key) }
-
-    /** Detects cookies that may apply only to a child stream path. */
-    @com.lagradost.cloudstream3.InternalAPI
-    fun hasPlaybackCookies(host: String): Boolean = transaction {
-        cookieStore.values.any { !it.isExpired() && matchesDomain(host, it) }
+        return storeLock.withLock {
+            cookieStore.entries.removeIf { it.value.isExpired() }
+            cookieHeaderFor(url, cookieStore.values)
+        }
     }
 
     /** Captures matching domain entries for one playback, keeping path and expiry checks per request. */
     fun snapshotForPlayback(host: String): (String) -> String? {
-        initializeSessionStore()
         val entries = storeLock.withLock {
             cookieStore.values.filter { !it.isExpired() && matchesDomain(host, it) }
         }
         return { url -> cookieHeaderFor(url, entries) }
     }
 
-    internal fun matchesCookieScope(url: String, entry: CookieEntry): Boolean =
-        extractHost(url)?.let { matchesScope(it, extractRequestPath(url), isHttps(url), entry) } == true
-
-    private fun matchesScope(host: String, path: String, secure: Boolean, entry: CookieEntry): Boolean =
-        matchesDomain(host, entry) && matchesPath(path, entry.path) && (!entry.secure || secure)
-
-    private fun CookieEntry.isExpiredAt(now: Long): Boolean = expiresAt != -1L && expiresAt <= now
-
-    internal fun cookieHeaderFor(
-        url: String, entries: Collection<CookieEntry>, now: Long = System.currentTimeMillis()
-    ): String? {
+    internal fun cookieHeaderFor(url: String, entries: Collection<CookieEntry>): String? {
         val host = extractHost(url) ?: return null
         val path = extractRequestPath(url)
         val secure = isHttps(url)
         return entries.asSequence()
-            .filter { !it.isExpiredAt(now) && matchesScope(host, path, secure, it) }
+            .filter { !it.isExpired() && matchesDomain(host, it) &&
+                matchesPath(path, it.path) && (!it.secure || secure) }
             .sortedByDescending { it.path.length }
             .joinToString("; ") { "${it.name}=${it.value}" }
             .ifEmpty { null }
     }
 
-    fun setCookieEntry(entry: CookieEntry) {
-        mutate(entry.domain, entry)
-    }
-
-    private fun mutate(owner: String, entry: CookieEntry, insecureOrigin: Boolean = false) {
-        initializeSessionStore()
+    internal fun updateBrowserCookies(previous: List<CookieEntry>, fresh: List<CookieEntry>) {
         storeLock.withLock {
-            if (insecureOrigin && (entry.secure || cookieStore[entry.key]?.secure == true)) return
-            write(entry.key, entry, ++sequence)
-            onMutation?.invoke(owner, setOf(entry.key))
+            for (entry in previous) cookieStore.remove(entry.key, entry)
+            for (entry in fresh) {
+                if (!entry.isExpired()) cookieStore[entry.key] = entry
+            }
         }
     }
 
-    internal fun applyHttpCookies(owner: String, capture: Long, entries: List<CookieEntry>) = transaction {
-        val changed = mutableSetOf<CookieKey>()
-        for (entry in entries) {
-            val key = entry.key
-            if (changedSince(listOf(key), capture)) continue
-            if (owner != key.domain && cookieStore[key]?.hostOnly != false && cookieStore.containsKey(key)) continue
-            write(key, entry, capture)
-            changed.add(key)
+    /**
+     * Internal structured insertion API for Stage 2 CDP synchronization.
+     */
+    fun setCookieEntry(entry: CookieEntry) {
+        storeLock.withLock {
+            if (entry.isExpired()) {
+                cookieStore.remove(entry.key)
+            } else {
+                cookieStore[entry.key] = entry
+            }
         }
-        if (changed.isNotEmpty()) onMutation?.invoke(owner, changed)
     }
 
     /**
      * Synchronizes a browser session snapshot atomically for an isolated session base domain under lock protection.
      */
     fun synchronizeSessionSnapshot(sessionOwnerDomain: String, freshEntries: List<CookieEntry>) {
-        initializeSessionStore()
         storeLock.withLock {
             val cleanOwner = sessionOwnerDomain.lowercase().trimStart('.')
 
@@ -309,14 +235,24 @@ open class CookieManager {
                 d == cleanOwner || d.endsWith(".$cleanOwner")
             }.toSet()
 
-            val scoped = freshEntries.filter {
-                val domain = it.domain.lowercase().trimStart('.')
-                domain == cleanOwner || domain.endsWith(".$cleanOwner")
-            }.associateBy { it.key }
-            val changed = existingKeysForSessionOwner + scoped.keys
-            val revision = ++sequence
-            for (key in changed) write(key, scoped[key], revision)
-            onMutation?.invoke(cleanOwner, changed)
+            val freshKeys = freshEntries.map { it.key }.toSet()
+
+            for (entry in freshEntries) {
+                val entryDomain = entry.domain.lowercase().trimStart('.')
+                if (entryDomain == cleanOwner || entryDomain.endsWith(".$cleanOwner")) {
+                    if (entry.isExpired()) {
+                        cookieStore.remove(entry.key)
+                    } else {
+                        cookieStore[entry.key] = entry
+                    }
+                }
+            }
+
+            for (oldKey in existingKeysForSessionOwner) {
+                if (!freshKeys.contains(oldKey)) {
+                    cookieStore.remove(oldKey)
+                }
+            }
         }
     }
 
@@ -383,7 +319,7 @@ open class CookieManager {
                 val dateStr = p.substring(8).trim()
                 val parsedEpoch = parseHttpDate(dateStr)
                 if (parsedEpoch != null) {
-                    expiresExpiresAt = parsedEpoch.coerceAtLeast(1L)
+                    expiresExpiresAt = parsedEpoch
                 }
             } else if (p.equals("secure", ignoreCase = true)) {
                 secure = true
@@ -400,17 +336,31 @@ open class CookieManager {
             expiresExpiresAt ?: -1L
         }
 
-        mutate(host, CookieEntry(name, cookieVal, cookieDomain, cookiePath, expiresAt, secure, httpOnly, hostOnly, sameSite),
-            insecureOrigin = !isHttps(url))
+        val key = CookieKey(name = name, domain = cookieDomain, path = cookiePath)
+
+        storeLock.withLock {
+            if (expiresAt > 0L && expiresAt <= System.currentTimeMillis()) {
+                cookieStore.remove(key)
+            } else {
+                val entry = CookieEntry(
+                    name = name,
+                    value = cookieVal,
+                    domain = cookieDomain,
+                    path = cookiePath,
+                    expiresAt = expiresAt,
+                    secure = secure,
+                    httpOnly = httpOnly,
+                    hostOnly = hostOnly,
+                    sameSite = sameSite
+                )
+                cookieStore[key] = entry
+            }
+        }
     }
 
     open fun removeAllCookies(callback: Any?) {
-        initializeSessionStore()
         storeLock.withLock {
-            clearedAt = ++sequence
-            revisions.clear()
             cookieStore.clear()
-            onClear?.invoke()
         }
     }
 

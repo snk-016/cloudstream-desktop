@@ -15,7 +15,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.getAndUpdate
-import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -58,8 +57,6 @@ class DesktopDownloadQueueManager(
 
     private val isShutdown = AtomicBoolean(false)
     private val queueMutex = Mutex()
-    private val lifecycleLock = Any()
-    private val cancellationCleanup = ConcurrentHashMap<String, DesktopDownloadQueueItem>()
     private val activeJobs = ConcurrentHashMap<String, Job>()
     private val cancellationFlags = ConcurrentHashMap<String, AtomicBoolean>()
 
@@ -101,7 +98,7 @@ class DesktopDownloadQueueManager(
      * Prevents unexpected background bandwidth consumption upon application startup.
      */
     private fun recoverInterruptedDownloads() {
-        _queueState.update { current ->
+        updateQueue { current ->
             val recoveredItems = current.items.map { item ->
                 when (item.state) {
                     DownloadQueueState.DOWNLOADING -> {
@@ -113,11 +110,6 @@ class DesktopDownloadQueueManager(
                             bytesPerSecond = 0L,
                             pausedAt = System.currentTimeMillis()
                         )
-                    }
-                    DownloadQueueState.CANCELLED -> {
-                        val clean = runCatching { cleanupCancelledFiles(item) }.getOrDefault(false)
-                        item.copy(downloadedBytes = if (clean) 0L else item.downloadedBytes,
-                            errorMessage = if (clean) null else "Cancelled temporary-file cleanup failed")
                     }
                     DownloadQueueState.COMPLETED -> {
                         // Verify destination file still exists
@@ -141,6 +133,57 @@ class DesktopDownloadQueueManager(
     /**
      * Atomically writes current queue state to persistenceFile via temp file rename.
      */
+    // Serialize every mutation and disk writer with the rescan commit. Hashing
+    // happens outside this lock so normal download progress stays responsive.
+    @Synchronized
+    private fun updateQueue(change: (DesktopDownloadQueueState) -> DesktopDownloadQueueState) =
+        _queueState.getAndUpdate(change)
+
+    fun previewRescan() = DownloadRescan.scan(fileService.baseDirectory, queueState.value)
+
+    fun importRescan(preview: List<RecoveredVideo>): Int {
+        require(preview.isNotEmpty())
+        val snapshot = queueState.value
+        val root = fileService.baseDirectory
+        val verified = DownloadRescan.scan(root, snapshot)
+        check(verified == preview)
+        val rows = verified.map { video ->
+            val file = File(root, video.relativePath)
+            val id = "local-" + video.digest
+            DesktopDownloadQueueItem(
+                id, DownloadItemMetadata(id, file.nameWithoutExtension), emptyList(),
+                destinationFilePath = file.absolutePath, state = DownloadQueueState.COMPLETED,
+                downloadedBytes = video.size, totalBytes = video.size, completedAt = video.modified
+            )
+        }
+        synchronized(this) {
+            check(!isShutdown.get() && snapshot === queueState.value && root == fileService.baseDirectory)
+            verified.forEach { video ->
+                val file = File(root, video.relativePath)
+                check(file.canonicalFile == file && file.length() == video.size &&
+                    file.lastModified() == video.modified && !fileService.getPartFile(file).exists() &&
+                    !fileService.getPartMetaFile(file).exists())
+            }
+            val next = snapshot.copy(items = snapshot.items + rows)
+            val target = persistenceFile.absoluteFile.toPath()
+            Files.createDirectories(target.parent)
+            val temp = Files.createTempFile(target.parent, "rescan-", ".tmp")
+            try {
+                java.io.FileOutputStream(temp.toFile()).use {
+                    it.write(json.encodeToString(next).encodeToByteArray())
+                    it.fd.sync()
+                }
+                check(!Thread.currentThread().isInterrupted && !isShutdown.get())
+                Files.move(temp, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+                _queueState.value = next
+            } finally {
+                Files.deleteIfExists(temp)
+            }
+        }
+        return rows.size
+    }
+
+    @Synchronized
     private fun persistState() {
         if (isShutdown.get()) return
 
@@ -198,14 +241,14 @@ class DesktopDownloadQueueManager(
 
         var createdItem: DesktopDownloadQueueItem? = null
 
-        _queueState.update { current ->
+        updateQueue { current ->
             // Duplicate prevention: check for non-terminal matching duplicateKey
             val existing = current.items.find {
                 it.metadata.duplicateKey == metadata.duplicateKey && !it.state.isTerminal
             }
             if (existing != null) {
                 createdItem = existing
-                return@update current
+                return@updateQueue current
             }
 
             val newItem = DesktopDownloadQueueItem(
@@ -231,7 +274,7 @@ class DesktopDownloadQueueManager(
      */
     fun pause(id: String): Boolean {
         var didPause = false
-        _queueState.update { current ->
+        updateQueue { current ->
             val updated = current.items.map { item ->
                 if (item.id == id && item.state.isPausable) {
                     didPause = true
@@ -261,7 +304,7 @@ class DesktopDownloadQueueManager(
      */
     fun resume(id: String): Boolean {
         var didResume = false
-        _queueState.update { current ->
+        updateQueue { current ->
             val updated = current.items.map { item ->
                 if (item.id == id && item.state.isResumable) {
                     didResume = true
@@ -289,50 +332,36 @@ class DesktopDownloadQueueManager(
      * Cancels an active, pending, or paused download.
      * Deletes in-flight .part files without touching completed media.
      */
-    fun cancel(id: String): Boolean = synchronized(lifecycleLock) {
-        if (isShutdown.get()) return@synchronized false
-        var cancelled: DesktopDownloadQueueItem? = null
-        _queueState.update { current ->
-            current.copy(items = current.items.map { item ->
+    fun cancel(id: String): Boolean {
+        var targetFileToDelete: File? = null
+        var didCancel = false
+
+        updateQueue { current ->
+            val updated = current.items.map { item ->
                 if (item.id == id && !item.state.isTerminal) {
+                    didCancel = true
                     cancellationFlags[id]?.set(true)
-                    cancelled = item
-                    item.copy(state = DownloadQueueState.CANCELLED, bytesPerSecond = 0L,
-                        errorMessage = "Cancellation cleanup pending")
-                } else item
-            })
+                    targetFileToDelete = item.destinationFile
+                    item.copy(
+                        state = DownloadQueueState.CANCELLED,
+                        bytesPerSecond = 0L
+                    )
+                } else {
+                    item
+                }
+            }
+            current.copy(items = updated)
         }
-        val item = cancelled ?: return@synchronized false
-        cancellationCleanup[id] = item
-        // A worker owns its handles until completion, even after the UI shows CANCELLED.
-        if (!activeJobs.containsKey(id)) finishCancellation(item)
-        persistState()
-        triggerQueueProcessing()
-        true
-    }
 
-    private fun cleanupCancelledFiles(item: DesktopDownloadQueueItem): Boolean {
-        val destination = item.destinationFile
-        // Do not delete a different recorded part path or another queue entry's resumable data.
-        if (item.partFile.canonicalFile != fileService.getPartFile(destination).canonicalFile) return false
-        if (_queueState.value.items.any { it.id != item.id &&
-                it.destinationFile.canonicalFile == destination.canonicalFile }) return false
-        return fileService.deletePartFilesChecked(destination)
-    }
-
-    private fun finishCancellation(item: DesktopDownloadQueueItem) {
-        val clean = runCatching { cleanupCancelledFiles(item) }.getOrDefault(false)
-        _queueState.update { current ->
-            current.copy(items = current.items.map {
-                if (it.id == item.id && it.state == DownloadQueueState.CANCELLED)
-                    it.copy(downloadedBytes = if (clean) 0L else it.downloadedBytes,
-                        bytesPerSecond = 0L,
-                        errorMessage = if (clean) null else "Cancelled temporary-file cleanup failed")
-                else it
-            })
+        targetFileToDelete?.let { dest ->
+            fileService.deletePartFiles(dest)
         }
-        cancellationCleanup.remove(item.id, item)
-        persistState()
+
+        if (didCancel) {
+            persistState()
+            triggerQueueProcessing()
+        }
+        return didCancel
     }
 
     /**
@@ -340,7 +369,7 @@ class DesktopDownloadQueueManager(
      */
     fun retry(id: String): Boolean {
         var didRetry = false
-        _queueState.update { current ->
+        updateQueue { current ->
             val updated = current.items.map { item ->
                 if (item.id == id && (item.state == DownloadQueueState.FAILED || item.state == DownloadQueueState.CANCELLED)) {
                     didRetry = true
@@ -371,7 +400,7 @@ class DesktopDownloadQueueManager(
     fun remove(id: String, deleteFiles: Boolean = false): Boolean {
         var itemToRemove: DesktopDownloadQueueItem? = null
 
-        _queueState.update { current ->
+        updateQueue { current ->
             itemToRemove = current.items.find { it.id == id }
             current.copy(items = current.items.filterNot { it.id == id })
         }
@@ -401,7 +430,7 @@ class DesktopDownloadQueueManager(
      */
     fun clearCompleted(deleteFiles: Boolean = false) {
         val completedItems = _queueState.value.items.filter { it.state == DownloadQueueState.COMPLETED }
-        _queueState.update { current ->
+        updateQueue { current ->
             current.copy(items = current.items.filterNot { it.state == DownloadQueueState.COMPLETED })
         }
 
@@ -420,10 +449,10 @@ class DesktopDownloadQueueManager(
      * Reorders an item to a new priority index in the queue.
      */
     fun reorder(id: String, targetIndex: Int) {
-        _queueState.update { current ->
+        updateQueue { current ->
             val list = current.items.toMutableList()
             val currentIndex = list.indexOfFirst { it.id == id }
-            if (currentIndex == -1) return@update current
+            if (currentIndex == -1) return@updateQueue current
 
             val item = list.removeAt(currentIndex)
             val safeIndex = targetIndex.coerceIn(0, list.size)
@@ -440,7 +469,7 @@ class DesktopDownloadQueueManager(
      */
     fun setMaxConcurrentDownloads(limit: Int) {
         val safeLimit = limit.coerceAtLeast(1)
-        _queueState.update { it.copy(maxConcurrentDownloads = safeLimit) }
+        updateQueue { it.copy(maxConcurrentDownloads = safeLimit) }
         persistState()
         triggerQueueProcessing()
     }
@@ -474,134 +503,112 @@ class DesktopDownloadQueueManager(
      * Spawns worker coroutine for a single download item.
      */
     private fun launchDownloadWorker(item: DesktopDownloadQueueItem) {
-        synchronized(lifecycleLock) {
-            val itemId = item.id
-            val cancelFlag = AtomicBoolean(false)
-            // Register cancellation before publishing DOWNLOADING to callers.
-            cancellationFlags[itemId] = cancelFlag
+        val itemId = item.id
+        val cancelFlag = AtomicBoolean(false)
+        // Register cancellation before publishing DOWNLOADING to callers.
+        cancellationFlags[itemId] = cancelFlag
 
-            val previous = _queueState.getAndUpdate { current ->
-                val updated = current.items.map {
-                    if (it.id == itemId && it.state == DownloadQueueState.PENDING) {
-                        it.copy(state = DownloadQueueState.DOWNLOADING, errorMessage = null)
-                    } else {
-                        it
-                    }
-                }
-                current.copy(items = updated)
-            }
-
-            if (previous.items.none { it.id == itemId && it.state == DownloadQueueState.PENDING }) {
-                cancellationFlags.remove(itemId, cancelFlag)
-                return
-            }
-
-            persistState()
-
-            val job = scope.launch(start = CoroutineStart.LAZY) {
-                try {
-                    val links = item.links.map { it.toExtractorLink() }
-                    val destination = item.destinationFile
-
-                    val result = engine.downloadControlled(
-                        links = links,
-                        destinationFile = destination,
-                        isCancelled = { cancelFlag.get() || isShutdown.get() },
-                        progressCallback = { downloaded, total, speed ->
-                            updateProgress(itemId, downloaded, total, speed)
-                        },
-                        commit = { target -> synchronized(lifecycleLock) {
-                            if (cancelFlag.get() || isShutdown.get() ||
-                                _queueState.value.items.none { it.id == itemId && it.state == DownloadQueueState.DOWNLOADING }) {
-                                false
-                            } else {
-                                fileService.finalizePartFile(target)
-                                // Promotion and COMPLETED publication share the cancellation lock.
-                                _queueState.update { current -> current.copy(items = current.items.map {
-                                    if (it.id == itemId) it.copy(state = DownloadQueueState.COMPLETED,
-                                        downloadedBytes = target.length(), totalBytes = target.length(),
-                                        bytesPerSecond = 0L, completedAt = System.currentTimeMillis()) else it
-                                }) }
-                                persistState()
-                                true
-                            }
-                        } }
-                    )
-
-                    queueMutex.withLock {
-                        _queueState.update { current ->
-                            val updated = current.items.map { itm ->
-                                if (itm.id == itemId && itm.state == DownloadQueueState.DOWNLOADING && !cancelFlag.get()) {
-                                    when {
-                                        result.success -> {
-                                            itm.copy(
-                                                state = DownloadQueueState.COMPLETED,
-                                                downloadedBytes = result.bytesDownloaded,
-                                                totalBytes = result.totalBytes,
-                                                bytesPerSecond = 0L,
-                                                completedAt = System.currentTimeMillis()
-                                            )
-                                        }
-                                        result.isCancelled -> {
-                                            itm.copy(
-                                                state = DownloadQueueState.CANCELLED,
-                                                bytesPerSecond = 0L
-                                            )
-                                        }
-                                        else -> {
-                                            itm.copy(
-                                                state = DownloadQueueState.FAILED,
-                                                bytesPerSecond = 0L,
-                                                errorMessage = result.errorReason ?: "Download failed"
-                                            )
-                                        }
-                                    }
-                                } else {
-                                    itm
-                                }
-                            }
-                            current.copy(items = updated)
-                        }
-                        persistState()
-                    }
-                } catch (e: CancellationException) {
-                    // Expected when job cancelled
-                } catch (t: Throwable) {
-                    queueMutex.withLock {
-                        _queueState.update { current ->
-                            val updated = current.items.map {
-                                if (it.id == itemId && it.state == DownloadQueueState.DOWNLOADING && !cancelFlag.get()) {
-                                    it.copy(state = DownloadQueueState.FAILED, errorMessage = t.message)
-                                } else {
-                                    it
-                                }
-                            }
-                            current.copy(items = updated)
-                        }
-                        persistState()
-                    }
+        val previous = updateQueue { current ->
+            val updated = current.items.map {
+                if (it.id == itemId && it.state == DownloadQueueState.PENDING) {
+                    it.copy(state = DownloadQueueState.DOWNLOADING, errorMessage = null)
+                } else {
+                    it
                 }
             }
-
-            activeJobs[itemId] = job
-            job.invokeOnCompletion {
-                synchronized(lifecycleLock) {
-                    // Structured worker completion happens only after streams and parallel children close.
-                    cancellationCleanup[itemId]?.let { finishCancellation(it) }
-                    cancellationFlags.remove(itemId, cancelFlag)
-                    activeJobs.remove(itemId, job)
-                    triggerQueueProcessing()
-                }
-            }
-            job.start()
+            current.copy(items = updated)
         }
+
+        if (previous.items.none { it.id == itemId && it.state == DownloadQueueState.PENDING }) {
+            cancellationFlags.remove(itemId, cancelFlag)
+            return
+        }
+
+        persistState()
+
+        val job = scope.launch(start = CoroutineStart.LAZY) {
+            try {
+                val links = item.links.map { it.toExtractorLink() }
+                val destination = item.destinationFile
+
+                val result = engine.download(
+                    links = links,
+                    destinationFile = destination,
+                    isCancelled = { cancelFlag.get() || isShutdown.get() },
+                    progressCallback = { downloaded, total, speed ->
+                        updateProgress(itemId, downloaded, total, speed)
+                    }
+                )
+
+                queueMutex.withLock {
+                    updateQueue { current ->
+                        val updated = current.items.map { itm ->
+                            if (itm.id == itemId && itm.state == DownloadQueueState.DOWNLOADING && !cancelFlag.get()) {
+                                when {
+                                    result.success -> {
+                                        itm.copy(
+                                            state = DownloadQueueState.COMPLETED,
+                                            downloadedBytes = result.bytesDownloaded,
+                                            totalBytes = result.totalBytes,
+                                            bytesPerSecond = 0L,
+                                            completedAt = System.currentTimeMillis()
+                                        )
+                                    }
+                                    result.isCancelled -> {
+                                        itm.copy(
+                                            state = DownloadQueueState.CANCELLED,
+                                            bytesPerSecond = 0L
+                                        )
+                                    }
+                                    else -> {
+                                        itm.copy(
+                                            state = DownloadQueueState.FAILED,
+                                            bytesPerSecond = 0L,
+                                            errorMessage = result.errorReason ?: "Download failed"
+                                        )
+                                    }
+                                }
+                            } else {
+                                itm
+                            }
+                        }
+                        current.copy(items = updated)
+                    }
+                    persistState()
+                }
+            } catch (e: CancellationException) {
+                // Expected when job cancelled
+            } catch (t: Throwable) {
+                queueMutex.withLock {
+                    updateQueue { current ->
+                        val updated = current.items.map {
+                            if (it.id == itemId && it.state == DownloadQueueState.DOWNLOADING && !cancelFlag.get()) {
+                                it.copy(state = DownloadQueueState.FAILED, errorMessage = t.message)
+                            } else {
+                                it
+                            }
+                        }
+                        current.copy(items = updated)
+                    }
+                    persistState()
+                }
+            }
+        }
+
+        activeJobs[itemId] = job
+        job.invokeOnCompletion {
+            cancellationFlags.remove(itemId, cancelFlag)
+            activeJobs.remove(itemId, job)
+            triggerQueueProcessing()
+        }
+        job.start()
     }
 
     /**
      * Throttled progress update for StateFlow.
      */
     private fun updateProgress(id: String, downloaded: Long, total: Long, speed: Long) {
-        _queueState.update { current ->
+        updateQueue { current ->
             val updated = current.items.map {
                 if (it.id == id && it.state == DownloadQueueState.DOWNLOADING) {
                     it.copy(
@@ -633,7 +640,7 @@ class DesktopDownloadQueueManager(
         cancellationFlags.clear()
 
         // Transition in-flight to PAUSED for safe restart
-        _queueState.update { current ->
+        updateQueue { current ->
             val updated = current.items.map {
                 if (it.state == DownloadQueueState.DOWNLOADING) {
                     it.copy(state = DownloadQueueState.PAUSED, bytesPerSecond = 0L)

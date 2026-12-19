@@ -1,10 +1,7 @@
 package com.lagradost.cloudstream4.ui.components
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -16,8 +13,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -29,22 +25,12 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusProperties
-import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.input.key.Key
-import androidx.compose.ui.input.key.KeyEventType
-import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
-import androidx.compose.ui.input.key.type
+import com.lagradost.cloudstream4.handleDesktopBack
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -53,7 +39,6 @@ import androidx.compose.ui.window.Dialog
 import com.lagradost.cloudstream3.SubtitleFile
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.Qualities
-import kotlinx.coroutines.launch
 
 enum class LinkDialogMode {
     PLAY,
@@ -77,6 +62,7 @@ fun LinkExtractionDialog(
             color = MaterialTheme.colorScheme.surface,
             tonalElevation = 8.dp,
             modifier = Modifier
+                .onPreviewKeyEvent { it.handleDesktopBack(onDismiss) }
                 .width(550.dp)
                 .padding(16.dp)
         ) {
@@ -177,54 +163,21 @@ fun LinkExtractionDialog(
                         )
                     }
                 } else {
-                    val listState = rememberLazyListState()
-                    val scope = rememberCoroutineScope()
-                    val requesters = remember(links.size) { List(links.size) { FocusRequester() } }
                     LazyColumn(
-                        state = listState,
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(260.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        itemsIndexed(links) { index, link ->
-                            val qualityStr = Qualities.getStringByInt(link.quality)
+                        items(links) { link ->
+                            val qualityStr = if (Regex("""(?i)\b[1-9]\d{2,3}p\b""").containsMatchIn(link.name)) null
+                                else Qualities.getStringByInt(link.quality).ifBlank { "Unknown" }
                             val isM3u = link.isM3u8
 
-                            val interaction = remember { MutableInteractionSource() }
-                            val focused by interaction.collectIsFocusedAsState()
                             Card(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .focusRequester(requesters[index])
-                                    .onPreviewKeyEvent { event ->
-                                        when (event.key) {
-                                            Key.DirectionUp, Key.DirectionDown -> {
-                                                val target = index + if (event.key == Key.DirectionUp) -1 else 1
-                                                if (event.type == KeyEventType.KeyDown && target in requesters.indices) {
-                                                    scope.launch {
-                                                        if (listState.layoutInfo.visibleItemsInfo.none { it.index == target }) {
-                                                            listState.scrollToItem(target)
-                                                            withFrameNanos { }
-                                                        }
-                                                        requesters[target].requestFocus()
-                                                    }
-                                                }
-                                                true
-                                            }
-                                            Key.Enter, Key.NumPadEnter -> {
-                                                if (event.type == KeyEventType.KeyUp) onSelectLink(link)
-                                                true
-                                            }
-                                            else -> false
-                                        }
-                                    }
-                                    .border(
-                                        2.dp,
-                                        if (focused) MaterialTheme.colorScheme.primary else Color.Transparent,
-                                        RoundedCornerShape(8.dp)
-                                    )
-                                    .clickable(interactionSource = interaction, indication = null) { onSelectLink(link) },
+                                    .clickable { onSelectLink(link) },
                                 shape = RoundedCornerShape(8.dp),
                                 colors = CardDefaults.cardColors(
                                     containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)
@@ -256,7 +209,7 @@ fun LinkExtractionDialog(
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                                     ) {
-                                        Box(
+                                        if (qualityStr != null) Box(
                                             modifier = Modifier
                                                 .background(
                                                     color = MaterialTheme.colorScheme.primary.copy(alpha = 0.2f),
@@ -274,7 +227,6 @@ fun LinkExtractionDialog(
 
                                         Button(
                                             onClick = { onSelectLink(link) },
-                                            modifier = Modifier.focusProperties { canFocus = false },
                                             colors = ButtonDefaults.buttonColors(
                                                 containerColor = MaterialTheme.colorScheme.primary
                                             ),

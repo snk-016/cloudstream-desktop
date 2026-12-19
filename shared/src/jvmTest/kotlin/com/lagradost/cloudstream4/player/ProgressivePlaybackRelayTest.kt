@@ -63,6 +63,38 @@ class ProgressivePlaybackRelayTest {
         header("Authorization", "client-ignored")
     }.build()).execute()
 
+    @Test fun relayRetainsOnlyTypedUpstreamFailure() {
+        for ((error, expected) in listOf(
+            java.net.SocketTimeoutException() to PlaybackFailure.TIMEOUT,
+            java.net.SocketException() to PlaybackFailure.NETWORK,
+            javax.net.ssl.SSLPeerUnverifiedException("synthetic hostname") to PlaybackFailure.CERTIFICATE,
+            javax.net.ssl.SSLHandshakeException("synthetic").apply {
+                initCause(java.security.cert.CertPathBuilderException())
+            } to PlaybackFailure.CERTIFICATE
+        )) {
+            val client = upstreamClient.newBuilder().addInterceptor { throw error }.build()
+            ProgressivePlaybackRelay.open("https://example.invalid/clip", emptyMap(), { "" }, client = client).use { relay ->
+                call(relay.url).use { assertEquals(502, it.code) }
+                assertEquals(expected, relay.failure)
+                assertFalse(relay.accessDenied)
+            }
+        }
+    }
+
+    @Test fun accessDenialIsScopedToTheMediaLease() {
+        for (status in listOf(401, 403, 503)) {
+            val source = upstream { it.sendResponseHeaders(status, -1) }
+            try {
+                ProgressivePlaybackRelay.open(source.url, emptyMap(), { "" }, client = upstreamClient).use { relay ->
+                    assertFalse(relay.accessDenied)
+                    call(relay.url).use { assertEquals(502, it.code) }
+                    assertEquals(status != 503, relay.accessDenied)
+                    assertEquals(if (status == 503) PlaybackFailure.SERVICE else null, relay.failure)
+                }
+            } finally { source.stop(0) }
+        }
+    }
+
     @Test
     fun onlyFixedResourceAndProxyHeaderAllowlist() {
         val requests = AtomicInteger()

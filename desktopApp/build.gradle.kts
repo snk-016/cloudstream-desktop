@@ -10,6 +10,24 @@ plugins {
     alias(libs.plugins.kotlin.serialization)
 }
 
+val desktopVersion = providers.gradleProperty("desktopVersion").get()
+val installation = providers.gradleProperty("desktopInstallType").orElse("portable").get()
+require(installation in setOf("portable", "msi"))
+val identity = tasks.register("desktopIdentity") {
+    val output = layout.buildDirectory.dir("generated/identity")
+    inputs.property("version", desktopVersion)
+    inputs.property("installation", installation)
+    outputs.dir(output)
+    doLast {
+        val file = output.get().file("desktop-identity.properties").asFile
+        file.parentFile.mkdirs()
+        file.writeText("version=$desktopVersion\ninstallation=$installation\n")
+    }
+}
+tasks.matching { it.name in setOf("packageMsi", "packageReleaseMsi") }.configureEach {
+    doFirst { require(installation == "msi") { "Build MSI with -PdesktopInstallType=msi" } }
+}
+
 val windowsHost = System.getProperty("os.name").startsWith("Windows", ignoreCase = true)
 
 kotlin {
@@ -21,6 +39,7 @@ kotlin {
                 optIn("com.lagradost.cloudstream3.Prerelease")
             }
         }
+        jvmMain { resources.srcDir(identity) }
         jvmMain.dependencies {
             implementation(libs.bundles.compose)
             implementation(libs.kotlinx.coroutines.core)
@@ -94,6 +113,13 @@ val resources = layout.buildDirectory.dir("portable-resources")
 val preparePortableResources = tasks.register<Sync>("preparePortableResources") {
     into(resources)
     from(checkout.file("LICENSE")) { into("common") }
+    from(checkout.file("tools/release/SOURCE-ACCESS.md")) { into("common") }
+    from(checkout.file("THIRD_PARTY_NOTICES.md")) { into("common/licenses") }
+    from(checkout.file("tools/release/Temurin-NOTICE.txt")) { into("common/licenses") }
+    if (windowsHost) {
+        from(checkout.file("tools/release/PLAYER-NOTICES.md")) { into("common") }
+        from(checkout.dir("tools/release/native-licenses")) { into("common/native-licenses") }
+    }
     from(checkout.file("shared/src/commonMain/kotlin/com/lagradost/cloudstream4/compose/colorpicker/LICENSE")) {
         into("common/licenses")
         rename { "colorpicker-MIT.txt" }
@@ -137,10 +163,10 @@ compose.desktop {
     application {
         mainClass = "com.lagradost.cloudstream4.MainKt"
         nativeDistributions {
-            modules("jdk.httpserver", "java.net.http")
+            modules("jdk.httpserver", "java.net.http", "jdk.crypto.ec", "jdk.unsupported")
             appResourcesRootDir.set(layout.buildDirectory.dir("portable-resources"))
             packageName = "CloudStream"
-            packageVersion = "1.0.0"
+            packageVersion = desktopVersion
 
             val iconsRoot = project.file("src/desktop-icons")
             windows {

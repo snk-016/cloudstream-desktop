@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import shutil
 import struct
+import zipfile
 
 
 def require_files(paths):
@@ -68,11 +69,26 @@ def main():
 
     args.output.mkdir(parents=True, exist_ok=True)
     file_base = args.output / f"CloudStream-{args.platform}-x64"
-    archive = Path(shutil.make_archive(str(file_base), archive_format, image.parent, image.name))
-    with archive.open("rb") as binary:
-        digest = hashlib.file_digest(binary, "sha256").hexdigest()
-    (args.output / "SHA256SUMS").write_text(f"{digest}  {archive.name}\n", encoding="ascii", newline="\n")
-    print(archive)
+    app = resources.parent
+    jars = list(app.glob("desktopApp-jvm*.jar"))
+    if len(jars) != 1:
+        raise SystemExit("Expected a single Desktop application JAR")
+    with zipfile.ZipFile(jars[0]) as jar:
+        identity = dict(line.split("=", 1) for line in
+                        jar.read("desktop-identity.properties").decode("ascii").splitlines())
+    if identity["installation"] != "portable":
+        raise SystemExit("Refusing to build a portable update from an MSI image")
+    (image / "desktop-image.txt").write_text(
+        f"{identity['version']} {args.platform.upper()}\n", encoding="ascii")
+    # Preserve the Linux tarball for manual installs. Both updater targets use ZIP.
+    formats = [archive_format] if archive_format == "zip" else [archive_format, "zip"]
+    with (args.output / "SHA256SUMS").open("w", encoding="ascii", newline="\n") as sums:
+        for fmt in formats:
+            archive = Path(shutil.make_archive(str(file_base), fmt, image.parent, image.name))
+            with archive.open("rb") as binary:
+                digest = hashlib.file_digest(binary, "sha256").hexdigest()
+            sums.write(f"{digest}  {archive.name}\n")
+            print(archive)
 
 
 if __name__ == "__main__":

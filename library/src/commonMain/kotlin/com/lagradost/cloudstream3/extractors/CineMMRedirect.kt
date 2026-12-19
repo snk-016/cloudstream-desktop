@@ -3,6 +3,22 @@ package com.lagradost.cloudstream3.extractors
 import com.lagradost.cloudstream3.SubtitleFile
 import com.lagradost.cloudstream3.utils.ExtractorApi
 import com.lagradost.cloudstream3.utils.ExtractorLink
+import com.lagradost.cloudstream3.utils.loadExtractor
+import io.ktor.http.Url
+
+// deobfuscated from https://hglink.to/main.js?v=1.1.3 using https://deobfuscate.io/
+private val mirrors = arrayOf(
+    "hgplaycdn.com",
+    "habetar.com",
+    "yuguaab.com",
+    "guxhag.com",
+    "auvexiug.com",
+    "xenolyzb.com",
+    "haxloppd.com",
+    "cavanhabg.com",
+    "dumbalag.com",
+    "uasopt.com"
+)
 
 class HgplayCDN: VidHidePro() {
     override val name: String = "CineMM"
@@ -62,7 +78,8 @@ class HglinkTo: CineMMRedirect() {
     override val mainUrl: String = "https://hglink.to"
 }
 
-/** Compatibility type for installations that reference legacy redirect extractors. */
+// These providers redirect to one of the other mirrors immediately,
+// i.e. they pick a random one of the links above
 abstract class CineMMRedirect : ExtractorApi() {
     override val name: String = "CineMMRedirect"
     override val requiresReferer: Boolean = false
@@ -72,5 +89,13 @@ abstract class CineMMRedirect : ExtractorApi() {
         referer: String?,
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
-    ) = Unit
+    ) {
+        val videoId = Url(url).encodedPath
+        val mirror = mirrors.random()
+
+        // re-use existing extractors by calling the ExtractorApi
+        // of the randomly selected mirror URL
+        val mirrorUrlWithVideoId = "https://$mirror$videoId"
+        loadExtractor(mirrorUrlWithVideoId, referer, subtitleCallback, callback)
+    }
 }

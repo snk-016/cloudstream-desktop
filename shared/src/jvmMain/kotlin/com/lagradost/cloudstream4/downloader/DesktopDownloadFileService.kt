@@ -266,17 +266,6 @@ open class DesktopDownloadFileService(
         if (meta.exists()) meta.delete()
     }
 
-    /** Called only after the owning worker has closed every output handle. */
-    internal fun deletePartFilesChecked(destinationFile: File): Boolean = try {
-        val part = getPartFile(destinationFile)
-        val meta = getPartMetaFile(destinationFile)
-        Files.deleteIfExists(part.toPath())
-        Files.deleteIfExists(meta.toPath())
-        !part.exists() && !meta.exists()
-    } catch (_: IOException) {
-        false
-    }
-
     /**
      * Atomically promotes a completed .part file to its canonical destination.
      * Removes the metadata file upon success.

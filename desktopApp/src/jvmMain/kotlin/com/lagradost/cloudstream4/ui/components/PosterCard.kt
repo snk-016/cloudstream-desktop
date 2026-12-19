@@ -42,7 +42,6 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil3.compose.AsyncImage
-import com.lagradost.cloudstream4.images.providerImage
 import com.lagradost.cloudstream3.AnimeSearchResponse
 import com.lagradost.cloudstream3.DubStatus
 import com.lagradost.cloudstream3.SearchResponse
@@ -55,6 +54,7 @@ import com.lagradost.cloudstream4.ui.theme.CsGradients
  * Full-bleed poster artwork, overlaid bottom title shadow, authentic badges,
  * and mouse hover / TV focus 2dp white outline.
  */
+@OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class, androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
 fun PosterCard(
     item: SearchResponse,
@@ -63,6 +63,7 @@ fun PosterCard(
     cardWidth: Dp = CsDimens.posterWidth,
     centerOverlay: (@Composable () -> Unit)? = null,
     progressFraction: Float? = null,
+    lastEpisodeKey: String? = null,
 ) {
     val interactionSource = remember { MutableInteractionSource() }
     val isHovered by interactionSource.collectIsHoveredAsState()
@@ -74,6 +75,11 @@ fun PosterCard(
         animationSpec = tween(durationMillis = 120)
     )
 
+    androidx.compose.foundation.TooltipArea(
+        tooltip = {
+            Text(item.name, color = Color.White, modifier = Modifier.background(Color(0xff20222a)).padding(8.dp))
+        }, delayMillis = 550
+    ) {
     Box(
         modifier = modifier
             .width(cardWidth)
@@ -98,15 +104,6 @@ fun PosterCard(
                 onClick = onClick
             )
     ) {
-        // Full Bleed Poster Image
-        if (!item.posterUrl.isNullOrBlank()) {
-            AsyncImage(
-                model = providerImage(item.posterUrl, item.apiName, item.posterHeaders),
-                contentDescription = item.name,
-                contentScale = ContentScale.Crop,
-                modifier = Modifier.fillMaxSize()
-            )
-        } else {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -114,12 +111,21 @@ fun PosterCard(
                 contentAlignment = Alignment.Center
             ) {
                 Text(
-                    text = item.name.take(2).uppercase(),
-                    fontSize = 32.sp,
+                    text = item.name, maxLines = 4, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center, modifier = Modifier.padding(10.dp),
+                    fontSize = 15.sp,
                     fontWeight = FontWeight.Bold,
-                    color = CsColors.grayTextColor
+                    color = Color.White
                 )
             }
+        // Full Bleed Poster Image
+        if (!item.posterUrl.isNullOrBlank()) {
+            AsyncImage(
+                model = item.posterUrl,
+                contentDescription = item.name,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
+            )
+
         }
 
         // Center Overlay (e.g. Continue Watching Play underlay / progress indicator)
@@ -206,12 +212,21 @@ fun PosterCard(
                 .align(Alignment.BottomCenter)
                 .padding(horizontal = 8.dp, vertical = 6.dp)
         ) {
+            lastEpisodeKey?.let { key ->
+                Regex("s([0-9]+)e([0-9]+)").matchEntire(key)?.destructured?.let { (season, episode) ->
+                    if (episode != "0") TvBadge(
+                        text = if (season == "0") "E$episode" else "S${season}E$episode",
+                        backgroundColor = CsColors.colorPrimary
+                    )
+                }
+            }
             Text(
                 text = item.name,
                 color = CsColors.textColor,
                 fontSize = 12.sp,
                 fontWeight = FontWeight.Bold,
-                maxLines = 1,
+                lineHeight = 16.sp,
+                maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
                 textAlign = TextAlign.Start
             )
@@ -244,5 +259,6 @@ fun PosterCard(
                 )
             }
         }
+    }
     }
 }

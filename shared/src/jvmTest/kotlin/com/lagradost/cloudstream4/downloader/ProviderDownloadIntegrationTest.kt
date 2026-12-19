@@ -303,7 +303,7 @@ class ProviderDownloadIntegrationTest {
             quality = 1080,
             type = ExtractorLinkType.VIDEO,
             headers = mapOf(
-                "Cookie" to "session_id=SECRET123; user=fixture-user",
+                "Cookie" to "session_id=SECRET123; user=sinko",
                 "Authorization" to "Bearer eyJhbGciOi...",
                 "X-Api-Key" to "SUPER_SECRET_KEY",
                 "User-Agent" to "CloudStream-Desktop/1.0",

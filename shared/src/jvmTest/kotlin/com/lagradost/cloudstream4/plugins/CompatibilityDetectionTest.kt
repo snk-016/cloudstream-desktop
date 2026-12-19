@@ -50,7 +50,7 @@ class CompatibilityDetectionTest {
         val plugin = SitePlugin(
             name = "Akwam",
             internalName = "Akwam",
-            url = "https://example.com/builds/LegacyAndroidPlugin.cs3",
+            url = "https://raw.githubusercontent.com/Abodabodd/re-3arabi/builds/Akwam.cs3",
             jarUrl = null,
             fileHash = "sha256-akwamhash",
             fileSize = 30000L

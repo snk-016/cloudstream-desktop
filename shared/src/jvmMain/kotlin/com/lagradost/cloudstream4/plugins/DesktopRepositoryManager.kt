@@ -1,8 +1,11 @@
 package com.lagradost.cloudstream4.plugins
 
 import com.lagradost.cloudstream3.TvType
+import com.lagradost.cloudstream3.APIHolder
+import com.lagradost.cloudstream3.network.TmdbAccess
+import com.lagradost.cloudstream3.network.TmdbSource
+import com.lagradost.cloudstream3.metaproviders.TmdbProvider
 import com.lagradost.cloudstream3.app
-import com.lagradost.cloudstream4.accounts.YoutubeAccountSettings
 import com.lagradost.cloudstream4.storage.PlatformPaths
 import com.lagradost.cloudstream4.viewmodels.DigestPair
 import com.lagradost.cloudstream4.viewmodels.PackageIntegrity
@@ -65,11 +68,30 @@ class DesktopRepositoryManager(
     private val pluginInstallMutex = Mutex()
     private val installedRepositories = ConcurrentHashMap<String, RepositoryInfo>()
     private val repoConfigFile = File(configDir, "repositories.json")
-    private val providerSettings by lazy {
-        DesktopProviderSettings(File(configDir, "provider-settings"), ::writeAtomically)
-    }
 
     companion object {
+        /**
+         * Suggested community repositories for desktop extension discovery (user-initiated onboarding).
+         * Note: These are NOT injected silently; the core application remains strictly empty until the user adds a repository.
+         */
+        val SUGGESTED_REPOSITORIES = listOf(
+            RepositoryInfo(
+                name = "Re-3arabi (Desktop Community)",
+                url = "https://raw.githubusercontent.com/Abodabodd/re-3arabi/desktop-builds/repo.json",
+                iconUrl = "https://raw.githubusercontent.com/Abodabodd/re-3arabi/refs/heads/main/icon.png",
+                description = "Arabic desktop community repository with verified JVM movie, series, and anime providers"
+            ),
+            RepositoryInfo(
+                name = "CloudStream Official Providers",
+                url = "https://raw.githubusercontent.com/recloudstream/extensions/refs/heads/master/repo.json",
+                iconUrl = "https://raw.githubusercontent.com/recloudstream/cloudstream/master/app/src/main/res/drawable/ic_launcher.png",
+                description = "Official community providers for CloudStream"
+            )
+        )
+
+        @Deprecated("Use SUGGESTED_REPOSITORIES; repositories must never be injected silently on startup", ReplaceWith("SUGGESTED_REPOSITORIES"))
+        val DEFAULT_REPOSITORIES = SUGGESTED_REPOSITORIES
+
         fun normalizeUrl(url: String): String {
             val trimmed = url.trim()
             return if (trimmed.startsWith("cloudstreamrepo://")) {
@@ -209,10 +231,16 @@ class DesktopRepositoryManager(
         val reason: String?
     )
 
+    val tmdbAccess = TmdbAccess()
+    private val catalog by lazy {
+        object : TmdbProvider(tmdbAccess) {
+            override val useMetaLoadResponse = true
+        }.apply { name = "TMDB" }
+    }
+
     init {
         cleanupStaleTempFiles()
         loadPersistedRepositories()
-        registerBuiltinProviders()
         loadInstalledPlugins()
     }
 
@@ -310,82 +338,19 @@ class DesktopRepositoryManager(
         }.getOrDefault(false)
     }
 
-    private fun settingsOriginFile(file: File) =
-        File(configDir, "provider-settings-origin/${file.name}.txt")
-
-    private fun settingsOrigin(file: File): String? = runCatching {
-        val record = settingsOriginFile(file)
-        if (record.length() != 129L) return@runCatching null
-        val (digest, origin) = record.readText().split(' ', limit = 2)
-        origin.takeIf { it.matches(Regex("[0-9a-f]{64}")) && digest == sha256Hex(file) }
-    }.getOrNull()
-
-    private fun settingsIdentity(value: String): String = MessageDigest.getInstance("SHA-256")
-        .digest(value.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
-
-    private suspend fun activatePlugin(file: File, origin: String? = null): LoadedPlugin {
-        val loader = pluginLoader as? DesktopPluginLoader ?: return pluginLoader.loadPlugin(file).getOrThrow()
-        return loader.loadPlugin(file) { plugin ->
-            val packageDigest by lazy { sha256Hex(file) }
-            val provider = plugin as? com.lagradost.cloudstream3.plugins.ProviderSettings
-            val hasAccount = YoutubeAccountSettings.matches(plugin.javaClass.name) { packageDigest }
-            if (provider == null && !hasAccount) return@loadPlugin null
-            val owner = origin ?: settingsOrigin(file) ?: "local-$packageDigest"
-            val identity = settingsIdentity("$owner/${file.name}/${plugin.javaClass.name}")
-            val capability = provider ?: YoutubeAccountSettings.open(configDir, owner, identity)
-            try {
-                providerSettings.attach(capability, identity).also {
-                    if (it == null) (capability as? YoutubeAccountSettings)?.close()
-                }
-            } catch (failure: Throwable) {
-                (capability as? YoutubeAccountSettings)?.close()
-                throw failure
-            }
-        }.getOrThrow()
-    }
-
-    fun settingsPanel(path: String?): DesktopProviderSettings.Panel? =
-        path?.let { (pluginLoader as? DesktopPluginLoader)?.settingsPanel(it) }
-
-    suspend fun readSettings(path: String, panel: DesktopProviderSettings.Panel): DesktopProviderSettings.State? =
-        (pluginLoader as? DesktopPluginLoader)?.withSettings(path, panel) { providerSettings.snapshot(panel) }
-
-    suspend fun saveSettings(path: String, panel: DesktopProviderSettings.Panel, values: Map<String, Map<String, String>>): Boolean =
-        (pluginLoader as? DesktopPluginLoader)?.withSettings(path, panel) { providerSettings.save(panel, values) } != null
-
-    suspend fun runSettingsAction(path: String, panel: DesktopProviderSettings.Panel, section: String, action: String): Boolean =
-        (pluginLoader as? DesktopPluginLoader)?.withSettings(path, panel) { providerSettings.action(panel, section, action) } != null
-
+    // Only own this built-in instance. Never evict a user-installed provider.
     fun registerBuiltinProviders() {
-        if (System.getenv("CLOUDSTREAM_TMDB_API_KEY").isNullOrBlank()) return
-        try {
-            com.lagradost.cloudstream3.APIHolder.allProviders.withLock {
-                val existingTmdb = com.lagradost.cloudstream3.APIHolder.allProviders.firstOrNull {
-                    it is com.lagradost.cloudstream3.metaproviders.TmdbProvider || it.name == "TMDB"
-                }
-                if (existingTmdb == null) {
-                    val tmdb = object : com.lagradost.cloudstream3.metaproviders.TmdbProvider() {
-                        override val useMetaLoadResponse = true
-                    }.apply {
-                        name = "TMDB"
-                    }
-                    com.lagradost.cloudstream3.APIHolder.allProviders.add(tmdb)
-                    com.lagradost.cloudstream3.APIHolder.addPluginMapping(tmdb)
-                    println("[DesktopRepositoryManager] Registered built-in TMDB provider with name TMDB")
-                } else {
-                    if (existingTmdb.name != "TMDB") {
-                        existingTmdb.name = "TMDB"
-                    }
-                    val hasMapping = com.lagradost.cloudstream3.APIHolder.apis.any { it == existingTmdb }
-                    if (!hasMapping) {
-                        com.lagradost.cloudstream3.APIHolder.addPluginMapping(existingTmdb)
-                    }
-                }
+        val enabled = tmdbAccess.source.value !in setOf(TmdbSource.LOADING, TmdbSource.NONE)
+        APIHolder.allProviders.withLock {
+            if (!enabled) {
+                APIHolder.allProviders.remove(catalog)
+                if (APIHolder.apis.any { it === catalog }) APIHolder.removePluginMapping(catalog)
+            } else if (APIHolder.allProviders.none { it !== catalog && it.name == "TMDB" }) {
+                if (APIHolder.allProviders.none { it === catalog }) APIHolder.allProviders.add(catalog)
+                if (APIHolder.apis.none { it.name == "TMDB" }) APIHolder.addPluginMapping(catalog)
             }
-            PluginEventManager.notifyPluginsChanged()
-        } catch (t: Throwable) {
-            println("[DesktopRepositoryManager] Failed to register built-in TMDB provider: ${t.javaClass.simpleName}")
         }
+        PluginEventManager.notifyPluginsChanged()
     }
 
     fun loadInstalledPlugins() {
@@ -394,7 +359,7 @@ class DesktopRepositoryManager(
         for (file in files) {
             try {
                 val loaded = kotlinx.coroutines.runBlocking {
-                    activatePlugin(file)
+                    pluginLoader.loadPlugin(file).getOrThrow()
                 }
                 println("[DesktopRepositoryManager] Loaded installed plugin: ${file.name} (Plugin: ${loaded.manifest.name})")
             } catch (t: Throwable) {
@@ -706,19 +671,14 @@ class DesktopRepositoryManager(
 
                     val newVersion = (pluginLoader as? DesktopPluginLoader)?.readPluginVersion(targetFile)
                     println("[DesktopRepositoryManager] Activating JVM package v$newVersion (previous: v$previousVersion)")
-                    val origin = settingsIdentity(source.repositoryUrl)
-                    activatePlugin(targetFile, origin)
-                    if (settingsPanel(targetFile.absolutePath) != null) {
-                        writeAtomically(settingsOriginFile(targetFile), "${sha256Hex(targetFile)} $origin")
-                    }
+                    pluginLoader.loadPlugin(targetFile).getOrThrow()
                 } catch (t: Throwable) {
                     println("[DesktopRepositoryManager] Package activation failed (${t.javaClass.simpleName})")
                     if (isUpdate) {
                         val restored = withContext(NonCancellable) {
                             runCatching {
-                                pluginLoader.unloadPlugin(targetFile.absolutePath)
                                 backupFile.copyTo(targetFile, overwrite = true)
-                                activatePlugin(targetFile)
+                                pluginLoader.loadPlugin(targetFile).getOrThrow()
                             }.isSuccess
                         }
                         if (restored) {
@@ -726,7 +686,6 @@ class DesktopRepositoryManager(
                             if (previousChecksum != null) runCatching { writeAtomically(marker, previousChecksum) }
                         }
                     } else {
-                        withContext(NonCancellable) { pluginLoader.unloadPlugin(targetFile.absolutePath) }
                         targetFile.delete()
                     }
                     if (t is CancellationException) throw t
@@ -749,15 +708,9 @@ class DesktopRepositoryManager(
             if (file.canonicalFile.parentFile != pluginsDir.canonicalFile) {
                 throw SecurityException("Refusing to delete file outside plugins directory")
             }
-            val loader = pluginLoader as? DesktopPluginLoader
-            val panel = loader?.settingsPanel(location)
-            if (panel != null) loader.withSettings(location, panel) {
-                (panel.plugin as? YoutubeAccountSettings)?.remove()
-            }
             pluginLoader.unloadPlugin(location)
             Files.deleteIfExists(file.toPath())
             Files.deleteIfExists(checksumFile(file).toPath())
-            Files.deleteIfExists(settingsOriginFile(file).toPath())
             Files.deleteIfExists(File("$location.bak").toPath())
             Unit
         }

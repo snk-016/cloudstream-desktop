@@ -3,7 +3,6 @@
 
 package com.lagradost.cloudstream4.ui.result
 
-import com.lagradost.cloudstream3.plugins.ManagedDashManifest
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
@@ -30,6 +29,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
@@ -46,8 +47,16 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.runtime.DisposableEffect
+import com.lagradost.cloudstream4.DetailNavigation
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.layout.ContentScale
@@ -58,7 +67,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import coil3.compose.AsyncImage
-import com.lagradost.cloudstream4.images.providerImage
 import com.lagradost.cloudstream3.ActorData
 import com.lagradost.cloudstream3.ActorRole
 import com.lagradost.cloudstream3.AnimeLoadResponse
@@ -79,7 +87,6 @@ import com.lagradost.cloudstream4.player.MediaItem
 import com.lagradost.cloudstream4.player.SubtitleTrack
 import com.lagradost.cloudstream4.ui.components.LinkDialogMode
 import com.lagradost.cloudstream4.ui.components.LinkExtractionDialog
-import com.lagradost.cloudstream4.ui.components.NavigableCarousel
 import com.lagradost.cloudstream4.ui.components.PosterCard
 import com.lagradost.cloudstream4.ui.components.TvBadge
 import com.lagradost.cloudstream4.ui.components.TvButton
@@ -95,23 +102,69 @@ import com.lagradost.cloudstream4.viewmodels.ResultViewModel
 import kotlinx.coroutines.launch
 import java.io.File
 
+@Composable
+private fun DetailsLayout(
+    modifier: Modifier,
+    title: String,
+    onBack: () -> Unit,
+    content: @Composable () -> Unit,
+) {
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .background(CsColors.primaryBlackBackground)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 28.dp, vertical = 14.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            TvButton(
+                text = "Back",
+                icon = { TvIcons.Back(size = 18.dp) },
+                onClick = onBack
+            )
+            Spacer(modifier = Modifier.width(16.dp))
+            Text(
+                text = title,
+                fontSize = 17.sp,
+                fontWeight = FontWeight.Bold,
+                color = CsColors.textColor,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        Box(Modifier.weight(1f).fillMaxWidth().clipToBounds()) {
+            content()
+        }
+    }
+}
+
 /**
  * Authentic CloudStream Android TV Content Details Screen (matches fragment_result_tv.xml).
  * High-impact hero backdrop, two-pane meta layout, authentic TV action buttons,
  * and 16:9 episode cards matching result_episode_large.xml.
  */
 @Composable
-fun ResultDetailsScreen(
+internal fun ResultDetailsScreen(
     viewModel: ResultViewModel,
+    navigation: DetailNavigation,
+    listState: LazyListState = rememberLazyListState(),
     queueManager: DesktopDownloadQueueManager? = null,
     libraryManager: DesktopLibraryManager? = null,
+    internalPlayback: Boolean = false,
     onBack: () -> Unit,
     onLaunchPlayer: (MediaItem, ExtractorLinkType) -> Unit,
-    onLaunchLocalFile: ((File, String) -> Unit)? = null,
+    onLaunchLocalFile: ((File, String, DownloadItemMetadata) -> Unit)? = null,
     onStatusMessage: ((String) -> Unit)? = null,
     onSelectMedia: ((SearchResponse) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
+    // Save with the title, outside disposable vertical LazyColumn items.
+    val providerScroll = rememberLazyListState()
+    val seasonScroll = rememberLazyListState()
+    val recommendationScroll = rememberLazyListState()
     val state = viewModel.state
     val response = state.currentResponse
     val queueState = queueManager?.queueState?.collectAsState()?.value
@@ -130,11 +183,7 @@ fun ResultDetailsScreen(
     var showWatchStatusDialog by remember { mutableStateOf(false) }
     val coroutineScope = rememberCoroutineScope()
 
-    Column(
-        modifier = modifier
-            .fillMaxSize()
-            .background(CsColors.primaryBlackBackground)
-    ) {
+    DetailsLayout(modifier, response?.name.orEmpty(), onBack) {
         if (state.isLoading) {
             Box(
                 modifier = Modifier.fillMaxSize(),
@@ -178,41 +227,34 @@ fun ResultDetailsScreen(
                             fontSize = 13.sp
                         )
                     }
-                    Spacer(modifier = Modifier.height(20.dp))
-                    TvButton(
-                        text = "Go Back",
-                        isPrimary = true,
-                        onClick = onBack
-                    )
+
                 }
             }
         } else if (response != null) {
             val isMovie = response is MovieLoadResponse || (response !is TvSeriesLoadResponse && response !is AnimeLoadResponse && state.allEpisodes.isEmpty())
 
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 28.dp, vertical = 14.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                TvButton(
-                    text = "Back",
-                    icon = { TvIcons.Back(size = 18.dp) },
-                    onClick = onBack
-                )
-                Spacer(modifier = Modifier.width(16.dp))
-                Text(
-                    text = response.name,
-                    fontSize = 17.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = CsColors.textColor,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
+            val currentMediaId = DesktopLibraryManager.generateId(response.apiName, response.url)
+            val watchedEpisodesMap = libraryState?.items?.find { it.id == currentMediaId }?.watchedEpisodes ?: emptyMap()
+
+            var order by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf("Original") }
+            var filter by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf("All") }
+            var jump by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf("") }
+            var missing by remember(filter, state.selectedSeason) { mutableStateOf(false) }
+            val visibleEpisodes = remember(state.filteredEpisodes, watchedEpisodesMap, order, filter) {
+                val rows = state.filteredEpisodes.filter { ep ->
+                    filter == "All" || (filter == "Watched") == watchedEpisodesMap.containsKey(
+                        DesktopLibraryManager.generateEpisodeKey(ep.season, ep.episode, ep.data))
+                }
+                when (order) {
+                    "Ascending" -> rows.sortedBy { it.episode }
+                    "Descending" -> rows.sortedByDescending { it.episode }
+                    else -> rows
+                }
             }
 
             LazyColumn(
-                modifier = Modifier.fillMaxWidth().weight(1f),
+                state = listState,
+                modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(bottom = 48.dp)
             ) {
                 // Hero Backdrop & Two-Pane Meta Header (matches background_poster_holder)
@@ -226,7 +268,7 @@ fun ResultDetailsScreen(
                         val backdropUrl = response.backgroundPosterUrl ?: response.posterUrl
                         if (!backdropUrl.isNullOrBlank()) {
                             AsyncImage(
-                                model = providerImage(backdropUrl, response.apiName, response.posterHeaders),
+                                model = backdropUrl,
                                 contentDescription = response.name,
                                 contentScale = ContentScale.Crop,
                                 modifier = Modifier.matchParentSize()
@@ -237,7 +279,7 @@ fun ResultDetailsScreen(
                         Box(
                             modifier = Modifier
                                 .matchParentSize()
-                                .background(CsGradients.backgroundShadow)
+                                .background(CsGradients.backgroundShadow).background(Color.Black.copy(alpha = 0.26f))
                         )
 
                         // Two-Pane Content Layout
@@ -258,7 +300,7 @@ fun ResultDetailsScreen(
                             ) {
                                 if (!response.posterUrl.isNullOrBlank()) {
                                     AsyncImage(
-                                        model = providerImage(response.posterUrl, response.apiName, response.posterHeaders),
+                                        model = response.posterUrl,
                                         contentDescription = response.name,
                                         contentScale = ContentScale.Crop,
                                         modifier = Modifier.fillMaxSize()
@@ -310,7 +352,7 @@ fun ResultDetailsScreen(
                                         )
                                     }
 
-                                    response.duration?.let { dur ->
+                                    response.duration?.takeIf { it > 0 }?.let { dur ->
                                         Text(
                                             text = "• ${formatDuration(dur)}",
                                             fontSize = 13.sp,
@@ -377,7 +419,7 @@ fun ResultDetailsScreen(
                                         val topMatch = state.availableProviders.firstOrNull()
                                         if (topMatch != null) {
                                             TvButton(
-                                                text = "▶ Watch on ${topMatch.providerName}",
+                                                text = "View title match",
                                                 isPrimary = true,
                                                 onClick = {
                                                     onSelectMedia?.invoke(topMatch.searchResponse)
@@ -392,7 +434,7 @@ fun ResultDetailsScreen(
                                             )
                                         } else {
                                             TvButton(
-                                                text = "No Providers Found",
+                                                text = "No title matches",
                                                 isPrimary = false,
                                                 enabled = false,
                                                 onClick = {}
@@ -410,7 +452,7 @@ fun ResultDetailsScreen(
                                                 onClick = {
                                                     val localFile = movieQueueItem.destinationFile
                                                     if (localFile.exists() && onLaunchLocalFile != null) {
-                                                        onLaunchLocalFile(localFile, response.name)
+                                                        onLaunchLocalFile(localFile, response.name, movieQueueItem.metadata)
                                                     } else {
                                                         onStatusMessage?.invoke("Completed file missing on disk")
                                                     }
@@ -485,12 +527,14 @@ fun ResultDetailsScreen(
                     }
                 }
 
-                // TMDB Provider Availability Section (Available on Providers)
+                // TMDB Provider Availability Section (Provider title matches)
                 if (state.isTmdbItem) {
                     item(key = "available_on_providers") {
                         TvProviderAvailabilitySection(
                             isSearching = state.isSearchingProviders,
+                            failed = state.providerSearchError != null,
                             providers = state.availableProviders,
+                            listState = providerScroll,
                             targetTitle = response.name,
                             onSelectProvider = { match ->
                                 onSelectMedia?.invoke(match.searchResponse)
@@ -608,23 +652,15 @@ fun ResultDetailsScreen(
 
                                 // Season selector chips with genuine custom names and episode counts
                                 if (state.availableSeasonItems.size > 1) {
-                                    NavigableCarousel(
-                                        itemCount = state.availableSeasonItems.size,
-                                        label = "seasons",
-                                        spacing = 8.dp,
-                                        onSelect = { viewModel.selectSeason(state.availableSeasonItems[it].season) },
-                                    ) { index, navigation ->
-                                        val item = state.availableSeasonItems[index]
-                                        val chipText = if (item.episodeCount > 0) {
-                                            "${item.name} (${item.episodeCount} ${if (item.episodeCount == 1) "ep" else "eps"})"
-                                        } else {
-                                            item.name
-                                        }
+                                    DetailCarousel(seasonScroll, state.availableSeasonItems, 8.dp, header = {
+                                        Text("Seasons", color = CsColors.textColor, fontWeight = FontWeight.Bold)
+                                    }, activate = { viewModel.selectSeason(it.season) }) { item, modifier, select ->
+                                        val count = item.episodeCount
                                         TvChip(
-                                            text = chipText,
+                                            text = if (count > 0) "${item.name} ($count ${if (count == 1) "ep" else "eps"})" else item.name,
+                                            modifier = modifier,
                                             selected = state.selectedSeason == item.season,
-                                            modifier = navigation,
-                                            onClick = { viewModel.selectSeason(item.season) }
+                                            onClick = select
                                         )
                                     }
                                     Spacer(modifier = Modifier.height(16.dp))
@@ -633,24 +669,50 @@ fun ResultDetailsScreen(
                         }
 
                         // Episodes List using authentic result_episode_large.xml styling
-                        val currentMediaId = DesktopLibraryManager.generateId(response.apiName, response.url)
-                        val watchedEpisodesMap = libraryState?.items?.find { it.id == currentMediaId }?.watchedEpisodes ?: emptyMap()
-
-                        items(state.filteredEpisodes) { episode ->
+                        item(key = "episode-tools") {
+                            Column(Modifier.fillMaxWidth().padding(horizontal = 28.dp, vertical = 8.dp)) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    TvButton(text = order, isPrimary = false, onClick = {
+                                        order = if (order == "Ascending") "Descending" else "Ascending"
+                                    })
+                                    listOf("All", "Watched", "Unwatched").forEach { value ->
+                                        TvButton(text = value, isPrimary = value == filter, onClick = { filter = value })
+                                    }
+                                }
+                                Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    androidx.compose.material3.OutlinedTextField(
+                                        value = jump, onValueChange = { jump = it.filter(Char::isDigit).take(7); missing = false },
+                                        singleLine = true, label = { Text("Episode number", color = Color.White) },
+                                        textStyle = androidx.compose.ui.text.TextStyle(color = Color.White),
+                                        modifier = Modifier.width(172.dp)
+                                    )
+                                    TvButton(text = "Jump", isPrimary = true, onClick = {
+                                        val number = jump.toIntOrNull()
+                                        val offset = visibleEpisodes.indexOfFirst { number != null && it.episode == number }
+                                        missing = offset < 0
+                                        val anchor = listState.layoutInfo.visibleItemsInfo.firstOrNull { it.key == "episode-tools" }
+                                        if (!missing && anchor != null) coroutineScope.launch {
+                                            listState.scrollToItem(anchor.index + 1 + offset)
+                                        }
+                                    })
+                                    Text(if (missing) "No match in this list" else "${visibleEpisodes.size} shown", color = Color.White)
+                                }
+                            }
+                        }
+                        items(visibleEpisodes) { episode ->
                             val epDuplicateKey = "${response.apiName.trim().lowercase()}:${response.name.trim().lowercase()}:s${episode.season ?: 0}e${episode.episode ?: 0}"
                             val epQueueItem = queueState?.items?.find { it.metadata.duplicateKey == epDuplicateKey }
                             val epKey = DesktopLibraryManager.generateEpisodeKey(episode.season, episode.episode, episode.data)
                             val isWatched = watchedEpisodesMap.containsKey(epKey)
 
                             TvEpisodeCard(
-                                providerName = response.apiName,
                                 episode = episode,
                                 seriesName = response.name,
                                 queueItem = epQueueItem,
                                 isWatched = isWatched,
                                 dubStatus = state.selectedDubStatus,
                                 onPlayClick = {
-                                    if (libraryManager != null && currentWatchStatus == null) {
+                                    if (!internalPlayback && libraryManager != null && currentWatchStatus == null) {
                                         coroutineScope.launch {
                                             libraryManager.setStatus(response, DesktopWatchStatus.WATCHING)
                                         }
@@ -658,17 +720,18 @@ fun ResultDetailsScreen(
                                     if (state.isTmdbItem) {
                                         val topMatch = state.availableProviders.firstOrNull()
                                         if (topMatch != null) {
-                                            onStatusMessage?.invoke("Opening ${topMatch.providerName} for episode streaming...")
+                                            onStatusMessage?.invoke("Opening a possible title match on ${topMatch.providerName}…")
                                             onSelectMedia?.invoke(topMatch.searchResponse)
                                         } else {
-                                            onStatusMessage?.invoke("Please select an available provider under 'Available on Providers' to stream this title.")
+                                            onStatusMessage?.invoke("No title match yet. Try searching a provider directly.")
                                         }
                                     } else {
                                         val isCompleted = epQueueItem?.state == DownloadQueueState.COMPLETED && epQueueItem.destinationFile.exists()
                                         if (isCompleted && onLaunchLocalFile != null) {
                                             // Offline playback with zero network delay
                                             val epLabel = "${response.name} - S${episode.season ?: 1}E${episode.episode ?: 1}"
-                                            onLaunchLocalFile(epQueueItem.destinationFile, epLabel)
+                                            onLaunchLocalFile(epQueueItem.destinationFile, epLabel,
+                                                epQueueItem.metadata.copy(parentUrl = response.url, playbackEpisodeKey = epKey))
                                         } else {
                                             val epTitle = "${response.name} - S${episode.season ?: 1}E${episode.episode ?: 1} ${episode.name ?: ""}"
                                             currentItemTitle = epTitle
@@ -746,29 +809,27 @@ fun ResultDetailsScreen(
                                 .fillMaxWidth()
                                 .padding(horizontal = 28.dp, vertical = 14.dp)
                         ) {
-                            Text(
-                                text = "More Like This",
-                                fontSize = 18.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = CsColors.textColor
-                            )
-                            Spacer(modifier = Modifier.height(12.dp))
-                            NavigableCarousel(
-                                itemCount = recs.size,
-                                label = "recommendations",
-                                spacing = 14.dp,
-                                onSelect = { onSelectMedia?.invoke(recs[it]) },
-                            ) { index, navigation ->
-                                val recommendation = recs[index]
-                                PosterCard(
-                                    item = recommendation,
-                                    onClick = { onSelectMedia?.invoke(recommendation) },
-                                    modifier = navigation,
-                                )
+                            DetailCarousel(recommendationScroll, recs, 14.dp, header = {
+                                Text("More Like This", fontSize = 18.sp, fontWeight = FontWeight.Bold,
+                                    color = CsColors.textColor)
+                            }, activate = { onSelectMedia?.invoke(it) }) { item, modifier, open ->
+                                PosterCard(item = item, modifier = modifier, onClick = open)
                             }
                         }
                     }
                 }
+            }
+        }
+
+        if (showWatchStatusDialog || showExtractionDialog) {
+            DisposableEffect(navigation, showWatchStatusDialog, showExtractionDialog) {
+                navigation.dismissOverlay = {
+                    if (showExtractionDialog) {
+                        showExtractionDialog = false
+                        viewModel.cancelLinkExtraction()
+                    } else showWatchStatusDialog = false
+                }
+                onDispose { navigation.dismissOverlay = null }
             }
         }
 
@@ -778,18 +839,11 @@ fun ResultDetailsScreen(
                 title = currentItemTitle,
                 mode = extractionMode,
                 isExtracting = state.isExtractingLinks,
-                links = if (extractionMode == LinkDialogMode.DOWNLOAD) {
-                    state.extractedLinks.filterNot { ManagedDashManifest.isTicket(it.url) }
-                } else state.extractedLinks,
+                links = state.extractedLinks,
                 subtitles = state.extractedSubs,
                 errorMessage = state.linkExtractionError,
                 onSelectLink = { selectedLink ->
                     showExtractionDialog = false
-                    state.extractedLinks.forEach { link ->
-                        if (link.url != selectedLink.url && ManagedDashManifest.isTicket(link.url)) {
-                            ManagedDashManifest.discard(link.url)
-                        }
-                    }
                     if (extractionMode == LinkDialogMode.PLAY) {
                         val subTracks = state.extractedSubs.map { sub ->
                             SubtitleTrack(
@@ -797,7 +851,8 @@ fun ResultDetailsScreen(
                                 name = sub.lang,
                                 language = sub.lang,
                                 uri = sub.url,
-                                isExternal = true
+                                isExternal = true,
+                                headers = sub.headers.orEmpty()
                             )
                         }
                         val effectiveHeaders = selectedLink.headers.toMutableMap()
@@ -811,7 +866,14 @@ fun ResultDetailsScreen(
                             subtitles = subTracks,
                             mediaId = response?.let { DesktopLibraryManager.generateId(it.apiName, it.url) },
                             episodeKey = targetEpisodeForPlay?.let { DesktopLibraryManager.generateEpisodeKey(it.season, it.episode, it.data) },
-                            apiName = response?.apiName
+                            apiName = response?.apiName,
+                            posterUrl = response?.posterUrl,
+                            libraryItem = response?.let {
+                                com.lagradost.cloudstream4.library.DesktopLibraryItem(
+                                    DesktopLibraryManager.generateId(it.apiName, it.url),
+                                    it.name, it.url, it.apiName, it.type, it.posterUrl, it.year, it.plot
+                                )
+                            }
                         )
                         onLaunchPlayer(mediaItem, selectedLink.type)
                     } else {
@@ -828,6 +890,8 @@ fun ResultDetailsScreen(
                                     posterUrl = ep.posterUrl ?: response.posterUrl,
                                     tvType = response.type,
                                     apiName = response.apiName,
+                                    parentUrl = response.url,
+                                    playbackEpisodeKey = DesktopLibraryManager.generateEpisodeKey(ep.season, ep.episode, ep.data),
                                     url = ep.data
                                 ) to "${response.name} - S${ep.season ?: 1}E${ep.episode ?: 1}"
                             } else {
@@ -844,7 +908,7 @@ fun ResultDetailsScreen(
                             // Chosen link is primary; remaining extracted links act as fallback mirrors
                             val primaryLink = DownloadLinkMetadata.fromExtractorLink(selectedLink)
                             val fallbackMirrors = state.extractedLinks
-                                .filterNot { it.url == selectedLink.url || ManagedDashManifest.isTicket(it.url) }
+                                .filterNot { it.url == selectedLink.url }
                                 .map { DownloadLinkMetadata.fromExtractorLink(it) }
                             val links = listOf(primaryLink) + fallbackMirrors
 
@@ -861,9 +925,6 @@ fun ResultDetailsScreen(
                 onDismiss = {
                     showExtractionDialog = false
                     viewModel.cancelLinkExtraction()
-                    state.extractedLinks.forEach { link ->
-                        if (ManagedDashManifest.isTicket(link.url)) ManagedDashManifest.discard(link.url)
-                    }
                 }
             )
         }
@@ -1038,7 +1099,6 @@ fun ResultDetailsScreen(
  */
 @Composable
 private fun TvEpisodeCard(
-    providerName: String,
     episode: Episode,
     seriesName: String,
     queueItem: DesktopDownloadQueueItem? = null,
@@ -1073,6 +1133,18 @@ private fun TvEpisodeCard(
                 }
             )
             .pointerHoverIcon(PointerIcon.Hand)
+            .focusable(interactionSource = interactionSource)
+            .onPreviewKeyEvent { event ->
+                if (event.type == KeyEventType.KeyDown) {
+                    when (event.key) {
+                        Key.Enter, Key.NumPadEnter, Key.Spacebar -> {
+                            onPlayClick()
+                            true
+                        }
+                        else -> false
+                    }
+                } else false
+            }
             .clickable(
                 interactionSource = interactionSource,
                 indication = null,
@@ -1096,7 +1168,7 @@ private fun TvEpisodeCard(
             ) {
                 if (!episode.posterUrl.isNullOrBlank()) {
                     AsyncImage(
-                        model = providerImage(episode.posterUrl, providerName),
+                        model = episode.posterUrl,
                         contentDescription = episode.name,
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize()
@@ -1139,10 +1211,10 @@ private fun TvEpisodeCard(
                 verticalArrangement = Arrangement.Center
             ) {
                 // Episode Number & Name
-                val epNumber = episode.episode ?: 1
-                val epTitle = episode.name ?: "Episode $epNumber"
+                val identifier = listOfNotNull(episode.season?.let { "S$it" }, episode.episode?.let { "E$it" }).joinToString("")
+                val epTitle = listOfNotNull(identifier.ifBlank { null }, episode.name).joinToString(" · ").ifBlank { "Episode" }
                 Text(
-                    text = "$epNumber. $epTitle",
+                    text = epTitle,
                     fontSize = 15.sp,
                     fontWeight = FontWeight.Bold,
                     color = if (isActive) Color.White else CsColors.textColor,
@@ -1427,7 +1499,9 @@ fun ActorCard(
  */
 @Composable
 fun TvProviderAvailabilitySection(
+    listState: LazyListState,
     isSearching: Boolean,
+    failed: Boolean,
     providers: List<ProviderAvailabilityMatch>,
     targetTitle: String,
     onSelectProvider: (ProviderAvailabilityMatch) -> Unit,
@@ -1438,28 +1512,27 @@ fun TvProviderAvailabilitySection(
             .fillMaxWidth()
             .padding(horizontal = 28.dp, vertical = 8.dp)
     ) {
-        // Section Header
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
+        val header: @Composable androidx.compose.foundation.layout.RowScope.() -> Unit = {
             TvIcons.Extensions(size = 20.dp, color = CsColors.colorPrimary)
             Text(
-                text = "Available on Providers",
+                text = "Provider title matches",
                 fontSize = 18.sp,
                 fontWeight = FontWeight.Bold,
                 color = CsColors.textColor
             )
             if (!isSearching && providers.isNotEmpty()) {
                 TvBadge(
-                    text = "${providers.size} AVAILABLE",
+                    text = "${providers.size} CANDIDATES",
                     backgroundColor = CsColors.statusReadyGreen
                 )
             }
         }
 
-        Spacer(modifier = Modifier.height(12.dp))
-
+        if (isSearching || providers.isEmpty()) {
+            Row(verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp), content = header)
+            Spacer(modifier = Modifier.height(12.dp))
+        }
         if (isSearching) {
             // Searching state
             Row(
@@ -1483,14 +1556,8 @@ fun TvProviderAvailabilitySection(
                 )
             }
         } else if (providers.isNotEmpty()) {
-            NavigableCarousel(
-                itemCount = providers.size,
-                label = "providers",
-                spacing = 12.dp,
-                onSelect = { onSelectProvider(providers[it]) },
-            ) { index, navigation ->
-                val match = providers[index]
-                TvProviderCard(match = match, onClick = { onSelectProvider(match) }, modifier = navigation)
+            DetailCarousel(listState, providers, 12.dp, header, onSelectProvider) { match, modifier, open ->
+                TvProviderCard(match, open, modifier)
             }
         } else {
             // Empty state (no matches on installed providers)
@@ -1504,19 +1571,19 @@ fun TvProviderAvailabilitySection(
                 horizontalArrangement = Arrangement.spacedBy(14.dp)
             ) {
                 TvBadge(
-                    text = "NOT FOUND",
+                    text = if (failed) "Failed" else "No match",
                     backgroundColor = CsColors.statusAndroidAmber
                 )
                 Column {
                     Text(
-                        text = "Not found on any installed provider",
+                        text = if (failed) "Provider search failed" else "No matching title found",
                         fontSize = 14.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = CsColors.textColor
                     )
                     Spacer(modifier = Modifier.height(2.dp))
                     Text(
-                        text = "Install additional provider extensions from the Extensions tab to discover streamable sources.",
+                        text = "Try searching an installed provider directly.",
                         fontSize = 12.sp,
                         color = CsColors.grayTextColor
                     )
@@ -1548,7 +1615,8 @@ fun TvProviderCard(
     Box(
         modifier = modifier
             .scale(scale)
-            .width(260.dp)
+            .width(300.dp)
+            .heightIn(min = 144.dp)
             .clip(CsDimens.shape)
             .background(
                 if (isHighlighted) CsColors.primaryGrayBackground else CsColors.boxItemBackground
@@ -1573,12 +1641,15 @@ fun TvProviderCard(
             ) {
                 Text(
                     text = match.providerName,
+                    modifier = Modifier.weight(1f).padding(end = 8.dp),
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
                     fontSize = 15.sp,
                     fontWeight = FontWeight.Bold,
                     color = CsColors.textColor
                 )
                 TvBadge(
-                    text = "READY",
+                    text = match.status,
                     backgroundColor = CsColors.colorPrimary
                 )
             }
@@ -1586,10 +1657,10 @@ fun TvProviderCard(
             Spacer(modifier = Modifier.height(6.dp))
 
             Text(
-                text = match.matchedTitle,
-                fontSize = 12.sp,
+                text = match.seasonLabel?.let { "$it · ${match.matchedTitle}" } ?: match.matchedTitle,
+                fontSize = 13.sp,
                 color = CsColors.grayTextColor,
-                maxLines = 1,
+                maxLines = 2,
                 overflow = TextOverflow.Ellipsis
             )
 
@@ -1610,7 +1681,8 @@ fun TvProviderCard(
             ) {
                 TvIcons.Play(size = 14.dp, color = CsColors.colorPrimary)
                 Text(
-                    text = "Watch on ${match.providerName}",
+                    text = "Open ${match.providerName}",
+                    maxLines = 2, overflow = TextOverflow.Ellipsis,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = CsColors.colorPrimary

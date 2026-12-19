@@ -108,14 +108,6 @@ class DesktopDownloadEngine(
         destinationFile: File,
         isCancelled: () -> Boolean = { false },
         progressCallback: (bytesDownloaded: Long, totalBytes: Long, bytesPerSec: Long) -> Unit = { _, _, _ -> }
-    ): DownloadResult = downloadControlled(links, destinationFile, isCancelled, progressCallback, null)
-
-    internal suspend fun downloadControlled(
-        links: List<ExtractorLink>,
-        destinationFile: File,
-        isCancelled: () -> Boolean = { false },
-        progressCallback: (bytesDownloaded: Long, totalBytes: Long, bytesPerSec: Long) -> Unit = { _, _, _ -> },
-        commit: ((File) -> Boolean)?
     ): DownloadResult = withContext(Dispatchers.IO) {
         if (links.isEmpty()) {
             return@withContext DownloadResult(
@@ -138,9 +130,9 @@ class DesktopDownloadEngine(
             val isHls = link.isM3u8 || link.url.contains(".m3u8", ignoreCase = true)
 
             val result = if (isHls) {
-                downloadHlsControlled(link, destinationFile, isCancelled, progressCallback, commit)
+                downloadHls(link, destinationFile, isCancelled, progressCallback)
             } else {
-                downloadDirectControlled(link, destinationFile, isCancelled, progressCallback, commit)
+                downloadDirect(link, destinationFile, isCancelled, progressCallback)
             }
 
             if (result.success) {
@@ -169,14 +161,6 @@ class DesktopDownloadEngine(
         destinationFile: File,
         isCancelled: () -> Boolean = { false },
         progressCallback: (bytesDownloaded: Long, totalBytes: Long, bytesPerSec: Long) -> Unit = { _, _, _ -> }
-    ): DownloadResult = downloadDirectControlled(link, destinationFile, isCancelled, progressCallback, null)
-
-    private suspend fun downloadDirectControlled(
-        link: ExtractorLink,
-        destinationFile: File,
-        isCancelled: () -> Boolean = { false },
-        progressCallback: (bytesDownloaded: Long, totalBytes: Long, bytesPerSec: Long) -> Unit = { _, _, _ -> },
-        commit: ((File) -> Boolean)?
     ): DownloadResult = withContext(Dispatchers.IO) {
         val partFile = fileService.getPartFile(destinationFile)
         var fileOutputStream: OutputStream? = null
@@ -405,7 +389,6 @@ class DesktopDownloadEngine(
                                     buffer = threadBuffer
                                 ) { chunkResponse ->
                                     fileMutex.withLock {
-                                        if (isCancelled() || !isActive) return@withLock
                                         bytesDownloaded.addAndGet(chunkResponse.size)
 
                                         if (chunkResponse.startByte == bytesWritten.get()) {
@@ -482,11 +465,7 @@ class DesktopDownloadEngine(
             }
 
             // Step 9: Atomic Promotion
-            if (isCancelled() || (commit != null && !commit(destinationFile))) {
-                return@withContext DownloadResult(success = false, isCancelled = true,
-                    errorReason = "Download cancelled before finalization")
-            }
-            if (commit == null) fileService.finalizePartFile(destinationFile)
+            fileService.finalizePartFile(destinationFile)
             notifyProgress()
 
             return@withContext DownloadResult(
@@ -511,8 +490,6 @@ class DesktopDownloadEngine(
                 isCancelled = cancelled,
                 errorReason = e.message ?: "Unexpected download error"
             )
-        } finally {
-            runCatching { fileOutputStream?.close() }
         }
     }
 
@@ -524,14 +501,6 @@ class DesktopDownloadEngine(
         destinationFile: File,
         isCancelled: () -> Boolean = { false },
         progressCallback: (bytesDownloaded: Long, totalBytes: Long, bytesPerSec: Long) -> Unit = { _, _, _ -> }
-    ): DownloadResult = downloadHlsControlled(link, destinationFile, isCancelled, progressCallback, null)
-
-    private suspend fun downloadHlsControlled(
-        link: ExtractorLink,
-        destinationFile: File,
-        isCancelled: () -> Boolean = { false },
-        progressCallback: (bytesDownloaded: Long, totalBytes: Long, bytesPerSec: Long) -> Unit = { _, _, _ -> },
-        commit: ((File) -> Boolean)?
     ): DownloadResult = withContext(Dispatchers.IO) {
         val partFile = fileService.getPartFile(destinationFile)
         var fileOutputStream: OutputStream? = null
@@ -608,10 +577,6 @@ class DesktopDownloadEngine(
                         errorReason = "Failed downloading HLS segment $segIndex / $totalSegments"
                     )
 
-                if (isCancelled()) {
-                    return@withContext DownloadResult(success = false, isCancelled = true,
-                        bytesDownloaded = bytesDownloaded.get(), errorReason = "HLS download cancelled before segment write")
-                }
                 fileOutputStream.write(segmentBytes)
                 bytesDownloaded.addAndGet(segmentBytes.size.toLong())
 
@@ -641,11 +606,7 @@ class DesktopDownloadEngine(
             fileOutputStream = null
 
             // Atomic Promotion
-            if (isCancelled() || (commit != null && !commit(destinationFile))) {
-                return@withContext DownloadResult(success = false, isCancelled = true,
-                    errorReason = "Download cancelled before finalization")
-            }
-            if (commit == null) fileService.finalizePartFile(destinationFile)
+            fileService.finalizePartFile(destinationFile)
             progressCallback(bytesDownloaded.get(), bytesDownloaded.get(), 0L)
 
             return@withContext DownloadResult(
@@ -662,8 +623,6 @@ class DesktopDownloadEngine(
                 isCancelled = cancelled,
                 errorReason = e.message ?: "Unexpected HLS download error"
             )
-        } finally {
-            runCatching { fileOutputStream?.close() }
         }
     }
 

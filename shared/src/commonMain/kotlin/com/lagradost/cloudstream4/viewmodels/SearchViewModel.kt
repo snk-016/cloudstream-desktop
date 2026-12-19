@@ -6,10 +6,9 @@ import androidx.compose.runtime.setValue
 import com.lagradost.cloudstream3.APIHolder
 import com.lagradost.cloudstream3.MainAPI
 import com.lagradost.cloudstream3.SearchResponse
-import com.lagradost.cloudstream3.mvvm.Resource
+import java.net.SocketException
 import com.lagradost.cloudstream4.core.APIRepository
 import com.lagradost.cloudstream4.plugins.PluginEventManager
-import com.lagradost.cloudstream4.verification.*
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -30,19 +29,16 @@ data class SearchUiState(
     val rawResults: List<SearchResponse> = emptyList(),
     val results: List<SearchResponse> = emptyList(),
     val isSearching: Boolean = false,
+    val partialMessage: String? = null,
     val errorMessage: String? = null,
     val searchHistory: List<SearchHistoryItem> = emptyList(),
-    val verification: List<ProviderVerification> = emptyList(),
-    val verificationSummary: VerificationSummary? = null,
 )
 
 class SearchViewModel(
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main),
     private val historyProvider: SearchHistoryProvider? = InMemorySearchHistoryProvider(),
     private val providerTimeoutMs: Long = DEFAULT_PROVIDER_TIMEOUT_MS,
-    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
-    private val verificationController: ProviderVerificationController? = null,
-    private val originPolicy: VerificationOriginPolicy = VerificationOriginPolicy()
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
 ) {
     companion object {
         const val DEFAULT_PROVIDER_TIMEOUT_MS = 10_000L
@@ -51,13 +47,9 @@ class SearchViewModel(
         private set
 
     private var debounceJob: Job? = null
+    private var generation = 0L
     private var searchJob: Job? = null
-    private var verificationJob: Job? = null
-    private var operationEpoch = 0L
     private val pluginListener: () -> Unit = {
-        searchJob?.cancel()
-        state = state.copy(isSearching = false)
-        cancelVerification()
         refreshApis()
     }
 
@@ -71,7 +63,6 @@ class SearchViewModel(
         PluginEventManager.removeListener(pluginListener)
         debounceJob?.cancel()
         searchJob?.cancel()
-        cancelVerification()
     }
 
     fun refreshHistory() {
@@ -108,9 +99,6 @@ class SearchViewModel(
         state = state.copy(
             selectedTypeFilter = filter,
             results = filtered,
-            errorMessage = if (filtered.isEmpty() && state.rawResults.isNotEmpty()) {
-                "No ${filter.label} found for '${state.query}'"
-            } else if (state.rawResults.isEmpty()) state.errorMessage else null
         )
     }
 
@@ -147,61 +135,44 @@ class SearchViewModel(
 
         // Only re-execute search if the selection changed (e.g. was uninstalled or replaced) and a query was active
         if (selectionChanged && state.query.isNotBlank()) {
-            executeSearch(state.query)
+            executeSearch(state.query, force = true, recordHistory = false)
         }
     }
 
     fun selectApi(api: MainAPI?) {
         if (state.selectedApi === api) return
-        cancelVerification()
         state = state.copy(selectedApi = api)
         if (state.query.isNotBlank()) {
-            executeSearch(state.query)
+            executeSearch(force = true, recordHistory = false)
         }
     }
 
     fun onQueryChange(newQuery: String) {
-        if (newQuery != state.query) {
-            searchJob?.cancel()
-            state = state.copy(isSearching = false)
-            cancelVerification()
-        }
-        state = state.copy(query = newQuery)
+        generation++
         debounceJob?.cancel()
-        if (newQuery.isBlank()) {
-            searchJob?.cancel()
-            state = state.copy(
-                rawResults = emptyList(),
-                results = emptyList(),
-                isSearching = false,
-                errorMessage = null
-            )
-            return
-        }
-
+        searchJob?.cancel()
+        state = state.copy(query = newQuery, rawResults = emptyList(), results = emptyList(),
+            isSearching = newQuery.isNotBlank(), errorMessage = null, partialMessage = null)
+        if (newQuery.isBlank()) return
+        val revision = generation
         debounceJob = scope.launch {
-            delay(400) // Debounce typing
-            executeSearch(newQuery)
+            delay(400)
+            if (generation == revision) executeSearch(newQuery, force = true, recordHistory = false)
         }
     }
 
-    fun executeSearch(query: String = state.query, force: Boolean = false) {
+    fun executeSearch(query: String = state.query, force: Boolean = false, recordHistory: Boolean = true) {
         val cleanQuery = query.trim()
         if (cleanQuery.isBlank()) return
+        if (recordHistory) addHistoryQuery(cleanQuery)
+        if (!force && state.query == query && searchJob?.isActive == true) return
+        val revision = ++generation
         debounceJob?.cancel()
-        if (!force && state.isSearching && state.query == cleanQuery) return
         searchJob?.cancel()
-        cancelVerification()
-        val searchEpoch = operationEpoch
+        state = state.copy(query = query, isSearching = true, errorMessage = null,
+            partialMessage = null, rawResults = emptyList(), results = emptyList())
         searchJob = scope.launch {
-            state = state.copy(
-                query = cleanQuery,
-                isSearching = true,
-                errorMessage = null,
-                rawResults = emptyList(),
-                results = emptyList()
-            )
-
+            if (revision != generation) return@launch
             val targets = if (state.selectedApi != null) {
                 listOf(state.selectedApi!!)
             } else {
@@ -220,15 +191,14 @@ class SearchViewModel(
 
             val accumulatedRaw = mutableListOf<SearchResponse>()
             val seenUrls = mutableSetOf<String>()
-            val issues = mutableListOf<String>()
 
+            var network = 0
+            var failures = 0
             try {
                 searchProvidersProgressive(targets, cleanQuery).collect { outcome ->
-                    if (operationEpoch != searchEpoch || state.query.trim() != cleanQuery) return@collect
-                    outcome.origin?.let { origin ->
-                        state = state.copy(verification = state.verification + ProviderVerification(outcome.api, origin))
-                    }
-                    outcome.issue?.let { issues.add(it) }
+                    if (revision != generation) return@collect
+                    if (outcome.failure != null) failures++
+                    if (outcome.failure == Failure.NETWORK) network++
                     val providerItems = outcome.items
                     if (providerItems.isNotEmpty()) {
                         var added = false
@@ -250,10 +220,13 @@ class SearchViewModel(
                     }
                 }
 
-                // Add to search history if query has at least 2 characters
-                if (operationEpoch != searchEpoch) return@launch
-                addHistoryQuery(cleanQuery)
-
+                if (revision != generation) return@launch
+                val issue = when {
+                    failures == 0 -> null
+                    network == failures -> "Network request failed or timed out."
+                    network > 0 -> "Network and provider requests failed."
+                    else -> "Provider search failed."
+                }
                 val finalRaw = accumulatedRaw.toList()
                 val filtered = filterResults(finalRaw, state.selectedTypeFilter)
 
@@ -261,112 +234,48 @@ class SearchViewModel(
                     isSearching = false,
                     rawResults = finalRaw,
                     results = filtered,
-                    errorMessage = if (finalRaw.isEmpty()) {
-                        if (state.verification.isNotEmpty()) null else issues.distinct().takeIf { it.isNotEmpty() }?.joinToString(". ")
-                    } else if (filtered.isEmpty()) {
-                        "No ${state.selectedTypeFilter.label} found for '$cleanQuery'"
-                    } else null
+                    errorMessage = issue.takeIf { failures == targets.size },
+                    partialMessage = if (failures in 1 until targets.size)
+                        "Partial results • $failures of ${targets.size} failed. $issue" else null
                 )
             } catch (e: CancellationException) {
                 // Cooperative cancellation when a new query arrives or user cancels
                 throw e
             } catch (t: Throwable) {
+                if (revision != generation) return@launch
                 state = state.copy(
                     isSearching = false,
-                    errorMessage = "Provider request failed"
+                    errorMessage = "Search failed"
                 )
             }
         }
     }
 
-    private data class ProviderSearchOutcome(
-        val api: MainAPI, val items: List<SearchResponse> = emptyList(),
-        val origin: String? = null, val issue: String? = null
-    )
+    private enum class Failure { NETWORK, PROVIDER }
+    private data class Outcome(val items: List<SearchResponse> = emptyList(), val failure: Failure? = null)
 
-    private fun searchProvidersProgressive(targets: List<MainAPI>, query: String): Flow<ProviderSearchOutcome> = channelFlow {
-        for (api in targets) launch(ioDispatcher) {
-            val outcome = try {
-                withTimeoutOrNull(providerTimeoutMs) {
-                    when (val res = APIRepository(api).search(query, page = 1)) {
-                        is Resource.Success -> ProviderSearchOutcome(api, res.value.items)
-                        is Resource.Failure -> {
-                            val origin = originPolicy.signalOrigin(res.errorString, api.mainUrl)
-                            val issue = when {
-                                origin != null -> null
-                                res.errorString.startsWith(VerificationOriginPolicy.REQUIRED) -> "Provider request failed"
-                                originPolicy.signalOrigin(res.errorString, api.mainUrl, VerificationOriginPolicy.DENIED) != null -> "Access denied"
-                                originPolicy.signalOrigin(res.errorString, api.mainUrl, VerificationOriginPolicy.NETWORK) != null || res.isNetworkError -> "Network request failed"
-                                else -> "Provider request failed"
-                            }
-                            ProviderSearchOutcome(api, origin = origin, issue = issue)
-                        }
-                        else -> ProviderSearchOutcome(api, issue = "Provider request failed")
-                    }
-                } ?: ProviderSearchOutcome(api, issue = "Provider request timed out")
-            } catch (e: CancellationException) { throw e }
-            catch (_: Throwable) { ProviderSearchOutcome(api, issue = "Provider request failed") }
-            send(outcome)
-        }
-    }
-
-    fun cancelVerification() {
-        operationEpoch++
-        verificationJob?.cancel()
-        verificationJob = null
-        verificationController?.cancel()
-        state = state.copy(verification = emptyList(), verificationSummary = null)
-    }
-
-    fun sessionOrigin(): String? {
-        val api = state.selectedApi ?: return null
-        if (verificationController == null || state.isSearching || state.query.isBlank() ||
-            verificationJob?.isActive == true) return null
-        return originPolicy.origin(api.mainUrl)?.takeIf { it.startsWith("https://") }
-    }
-
-    fun prepareSession() {
-        val api = state.selectedApi ?: return
-        val origin = sessionOrigin() ?: return
-        state = state.copy(verification = listOf(ProviderVerification(api, origin, explicit = true)),
-            verificationSummary = null)
-    }
-
-    fun verify(request: ProviderVerification, remember: Boolean) {
-        val controller = verificationController ?: return
-        if (verificationJob?.isActive == true || state.verification.none { it === request } ||
-            originPolicy.origin(request.api.mainUrl) != request.origin) return
-        val epoch = operationEpoch
-        val query = state.query.trim()
-        val selected = state.selectedApi
-        fun current() = operationEpoch == epoch && state.query.trim() == query && state.selectedApi === selected &&
-            originPolicy.origin(request.api.mainUrl) == request.origin &&
-            APIHolder.apis.withLock { APIHolder.apis.any { it === request.api } }
-        verificationJob = scope.launch {
-            state = state.copy(verification = state.verification.map {
-                if (it === request) ProviderVerification(it.api, it.origin, VerificationPhase.VERIFYING, it.explicit) else it
-            })
-            var accepted: List<SearchResponse> = emptyList()
-            val result = controller.verify(request, remember, ::current) {
-                val res = withTimeoutOrNull(providerTimeoutMs) { APIRepository(request.api).search(query, 1) }
-                if (res is Resource.Success && current() && (!request.explicit || res.value.items.isNotEmpty())) { accepted = res.value.items; true } else false
+    private fun searchProvidersProgressive(targets: List<MainAPI>, query: String): Flow<Outcome> = channelFlow {
+        for (api in targets) {
+            launch(ioDispatcher) {
+                // Inspect the original exception before safeApiCall flattens provider and transport errors.
+                val outcome = try {
+                    withTimeoutOrNull(minOf(providerTimeoutMs, APIRepository.getTimeout(api.searchTimeoutMs))) {
+                        api.search(query, 1)?.let { Outcome(it.items) } ?: Outcome(failure = Failure.PROVIDER)
+                    } ?: Outcome(failure = Failure.NETWORK)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    val network = e is SocketException || e is java.net.SocketTimeoutException ||
+                        e is java.net.UnknownHostException || e is javax.net.ssl.SSLException
+                    Outcome(failure = if (network) Failure.NETWORK else Failure.PROVIDER)
+                }
+                send(outcome)
             }
-            if (!current()) return@launch
-            val raw = if (result.phase == VerificationPhase.ACCEPTED)
-                (state.rawResults + accepted).distinctBy { it.url } else state.rawResults
-            state = state.copy(
-                verification = state.verification.map {
-                    if (it.api === request.api) ProviderVerification(it.api, it.origin, result.phase, it.explicit) else it
-                },
-                verificationSummary = result.summary,
-                rawResults = raw, results = filterResults(raw, state.selectedTypeFilter),
-                errorMessage = null
-            )
         }
     }
 
     fun clear() {
-        cancelVerification()
+        generation++
         debounceJob?.cancel()
         searchJob?.cancel()
         state = state.copy(
@@ -374,7 +283,7 @@ class SearchViewModel(
             rawResults = emptyList(),
             results = emptyList(),
             isSearching = false,
-            errorMessage = null
+            partialMessage = null, errorMessage = null
         )
     }
 }

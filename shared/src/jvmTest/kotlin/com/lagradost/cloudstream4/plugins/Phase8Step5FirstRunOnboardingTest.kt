@@ -99,6 +99,13 @@ class Phase8Step5FirstRunOnboardingTest {
         val repos = manager.getRepositories()
         assertEquals("Fresh profile must have exactly 0 repositories configured", 0, repos.size)
         assertFalse("repositories.json must NOT be generated with phantom repositories on boot", repoConfigFile.exists())
+
+        // Suggested repositories must exist as optional recommendations, not mandatory injected repos
+        assertTrue("Suggested repositories must be defined in companion", DesktopRepositoryManager.SUGGESTED_REPOSITORIES.isNotEmpty())
+        for (suggested in DesktopRepositoryManager.SUGGESTED_REPOSITORIES) {
+            assertTrue("Suggested URL must start with https://", suggested.url.startsWith("https://"))
+            assertFalse("Suggested repo must NOT be automatically added", repos.any { it.url == suggested.url })
+        }
     }
 
     private fun findStagedDistDir(): File {

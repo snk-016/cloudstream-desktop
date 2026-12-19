@@ -1,107 +1,87 @@
-<p align="center"><img src="desktopApp/src/desktop-icons/icon-linux.png" width="112" alt="CloudStream Desktop logo"></p>
+<div align="center">
+  <h1>CloudStream Desktop</h1>
+  <p>Browse a catalog, organize a watchlist and play media from sources you choose.</p>
+  <p>
+    <img alt="Release 1.1.0" src="https://img.shields.io/badge/release-1.1.0-4856dc">
+    <img alt="Target Windows x64" src="https://img.shields.io/badge/Windows-x64-1768b3">
+    <a href="LICENSE"><img alt="GPL-3.0-only" src="https://img.shields.io/badge/license-GPL--3.0--only-237657"></a>
+  </p>
+  <p><a href="#install">Install</a> · <a href="#first-run">First run</a> · <a href="docs/USER_GUIDE.md">User guide</a> · <a href="docs/releases/v1.1.0.md">Release notes</a> · <a href="docs/ARCHITECTURE.md">Architecture</a></p>
+</div>
 
-# CloudStream Desktop
+**An independent, unofficial desktop adaptation of [CloudStream](https://github.com/recloudstream/cloudstream).** This project is maintained separately from the upstream Android app. Desktop extension compatibility varies.
 
-CloudStream Desktop is an unofficial community adaptation of [CloudStream](https://github.com/recloudstream/cloudstream) for Windows and Linux. Browse movies and series with TMDB, search your installed extensions, organize your library, and play or download supported media from a native desktop interface.
-
-[GitHub Releases](https://github.com/snk-016/cloudstream-desktop/releases) · [Report an issue](https://github.com/snk-016/cloudstream-desktop/issues/new/choose)
-
-## Download and installation
-
-All Windows and Linux packages below include Java 17. Source archives, checksum files, and license bundles are reference downloads. They cannot install the app.
-
-### Windows x64 — Recommended installation
-
-**Setup.exe alone cannot install CloudStream Desktop.** Download **both** files into the **same folder**, keep their original names, and then run Setup.exe.
-
-1. [Download Setup.exe](https://github.com/snk-016/cloudstream-desktop/releases/download/v1.0.0/CloudStream-Desktop-1.0.0-Setup.exe)
-2. [Download the matching Windows x64 MSI](https://github.com/snk-016/cloudstream-desktop/releases/download/v1.0.0/CloudStream-Desktop-1.0.0-windows-x64.msi)
-3. Open Setup.exe. Follow its prerequisite checks, select **Recheck** if you installed a missing runtime, and then select **Install application**. The MSI creates a **CloudStream Desktop (Public)** desktop shortcut and Start Menu group.
-
-The Windows installers are unsigned. Windows may show a publisher or SmartScreen warning. Verify the files against the release [SHA256SUMS](https://github.com/snk-016/cloudstream-desktop/releases/download/v1.0.0/SHA256SUMS) before running them.
-
-### Windows x64 — Direct MSI installation
-
-[Download and run the Windows x64 MSI](https://github.com/snk-016/cloudstream-desktop/releases/download/v1.0.0/CloudStream-Desktop-1.0.0-windows-x64.msi) when the prerequisites are ready. Use Windows 10 build 19044 or later, or Windows 11, on x64. The application needs the Microsoft Visual C++ v14 Redistributable for x64, version 14.40.33810.0 or later. Install it separately if it is missing. [Microsoft Visual C++ Redistributable downloads](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist)
-
-WebView2 Evergreen Runtime and .NET Framework 4.6.2 or later are optional for browser verification. Configure mpv.net, mpv, or VLC separately for external playback. [Microsoft WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/)
-
-### Windows x64 — Portable ZIP
-
-[Download the Windows x64 portable ZIP](https://github.com/snk-016/cloudstream-desktop/releases/download/v1.0.0/CloudStream-Desktop-1.0.0-windows-x64.zip), extract the entire archive, and run `CloudStream Desktop.exe`. The same Windows and Visual C++ requirements apply.
-
-### Linux x64 — Portable archive
-
-[Download the Linux x64 tar.gz](https://github.com/snk-016/cloudstream-desktop/releases/download/v1.0.0/CloudStream-Desktop-1.0.0-linux-x64.tar.gz) and extract it. Use a glibc-based x64 Linux desktop with X11 or XWayland, OpenGL dispatch, Fontconfig, and installed fonts.
-
-```sh
-tar -xzf CloudStream-Desktop-1.0.0-linux-x64.tar.gz
-cd 'CloudStream Desktop'
-./Start-CloudStream-Desktop.sh --check
-./Start-CloudStream-Desktop.sh
-```
-
-[Release assets](https://github.com/snk-016/cloudstream-desktop/releases/tag/v1.0.0) · [Windows notices and packaging source](https://github.com/snk-016/cloudstream-desktop/releases/download/v1.0.0/CloudStream-Desktop-1.0.0-Windows-Notices-and-Source.tar.gz) · [Linux licenses and notices](https://github.com/snk-016/cloudstream-desktop/releases/download/v1.0.0/CloudStream-Desktop-1.0.0-Linux-Licenses.tar.gz) · [Corresponding source and build scripts](https://github.com/snk-016/cloudstream-desktop/releases/download/v1.0.0/CloudStream-Desktop-1.0.0-Corresponding-Source.tar)
-
-## Screenshots
-
-CloudStream Desktop running on Windows with sample titles and extensions.
-
-![Home carousel and content rows](assets/screenshots/home.png)
-
-| Title details and extension availability | Keyboard focus in the stream source picker |
-| --- | --- |
-| ![Title details with scrollable extension matches](assets/screenshots/details.png) | ![Stream source picker with visible keyboard focus](assets/screenshots/sources.png) |
+Start with your own TMDB key for discovery, add compatible providers from repositories you trust, or play completed downloads. No streaming providers or shared TMDB key are bundled. Only access content you have permission to use.
 
 ## What you can do
 
-- Discover movies and TV with TMDB. Browse the Home carousel, view artwork, ratings and release dates, search the catalog, and see matching titles from installed extensions.
-- Add your own extension repositories by URL. Install, update and manage compatible JVM extensions from the Extensions screen. The app ships with zero extensions and zero predefined repository URLs.
-- Play supported streams in mpv.net, mpv or VLC. Configure an executable path if your player is installed in a custom location.
-- Save titles to your library and manage watch history and downloads. Downloaded media can be played offline when the source supports downloads.
-- Navigate provider and source selectors with the mouse or keyboard. Use the arrows or horizontal scrolling to move through providers and press Enter to select the focused entry.
+| Browse | Watch | Organize |
+| --- | --- | --- |
+| Search across selected providers, revisit recent searches and browse TMDB recommendations. | Use the experimental internal Windows player or hand off to an external player. | Save titles, track episodes, resume from Continue Watching and rescan downloaded files. |
+| Switch seasons, jump to an episode and return to results with Back. | Change sources, tracks, playback speed and video fit from the overlay. | Review queued and completed downloads, grouped by title and season where metadata permits. |
 
-## Extensions
+## Install
 
-CloudStream Desktop ships with zero bundled extensions and zero preset repositories. To add the independent 3arabi Desktop repository, open **Extensions → Add Repository** and follow its installation instructions. [3arabi Desktop repository](https://github.com/snk-016/3arabi-desktop) · [Import instructions](https://github.com/snk-016/3arabi-desktop#install)
+**v1.1.0 targets Windows x64 only.** [Download Setup (recommended)](https://github.com/snk-016/cloudstream-desktop/releases/download/v1.1.0/CloudStream-Desktop-1.1.0-Setup.exe) · [Portable ZIP](https://github.com/snk-016/cloudstream-desktop/releases/download/v1.1.0/CloudStream-windows-x64.zip) · [All files and checksums](https://github.com/snk-016/cloudstream-desktop/releases/tag/v1.1.0) Linux development is deferred and the historical v1.0.0 Linux release is unchanged.
 
-## TMDB catalog
+- Windows 10 x64 build 19044 or later. Java 17 is bundled.
+- [Microsoft Visual C++ x64 Redistributable](https://aka.ms/vc14/vc_redist.x64.exe) 14.40.33810.0 or later.
+- [Microsoft Edge WebView2 Evergreen Runtime](https://developer.microsoft.com/microsoft-edge/webview2/) for internal playback and browser-based verification.
 
-Obtain an API key authorized for your use from [TMDB](https://developer.themoviedb.org/docs/getting-started). Set the `CLOUDSTREAM_TMDB_API_KEY` environment variable for the application process and restart the app. The public source and builds omit a shared TMDB key. Your library and extension management remain available before TMDB is configured.
+Check the download’s SHA-256 against the accompanying checksum list. Run **`CloudStream-Desktop-1.1.0-Setup.exe`** under your normal Windows account. It contains the MSI. If Setup reports a missing prerequisite, install it from Microsoft and choose **Recheck**.
 
-<img src="assets/tmdb-logo.svg" width="92" alt="The Movie Database">
+Prefer a portable copy? Extract `CloudStream-windows-x64.zip` to a writable folder, run `Check requirements.exe`, then open `CloudStream.exe`. Back up existing data before switching packages. [Installation, migration and recovery](docs/USER_GUIDE.md#install-and-migrate)
 
-This product uses the TMDB API but is not endorsed or certified by TMDB.
+## First run
 
-Movie and TV metadata and artwork come from [The Movie Database](https://www.themoviedb.org). See the [third-party notices](THIRD_PARTY_NOTICES.md) for logo attribution.
+1. **Choose a catalog.** In **Settings → TMDB**, select **Get API Key**, enter your personal v3 API key, then **Test Connection** and **Save**. Select TMDB from the Home provider menu. You can skip this step and browse a provider directly.
+2. **Add a provider.** In **Extensions → Add Repository**, enter a trusted raw repository JSON URL and choose **Add**. Install a **Desktop Ready** extension from **Available**. Review **Installed** before searching. TMDB supplies metadata. Playback requires a compatible source or local media.
+3. **Choose a player.** Open **Settings → Player**. Select **Internal player**, Windows System Default, mpv.net, Original MPV, VLC or a custom executable. Use **Test Launch Active Player** to check your choice.
+4. **Find a title.** Choose a provider or search by title. For a TMDB result, check the title match before selecting a source. Use **Add to Library** to keep the title, or **Download** where supported.
 
-## Known limitations
+![Windows internal player showing transport controls over a local test pattern](docs/images/playback.png)
 
-- Catalog availability, playback and downloads depend on the media source and your extensions. Progressive and HLS support varies by player and source. Some DASH or authenticated streams require a compatible external player.
-- The public build keeps SDK compatibility types for the legacy CineMM redirect, Videa and NineAnime helpers. Extensions that rely on those implementations may have fewer working sources.
-- Google account sign-in requires an authorized Desktop OAuth client. Extensions may also have separate access requirements.
+### Controls
+
+Use the mouse wheel to scroll, row arrows to browse horizontally and **Back** to return from details. Move the pointer over video to reveal controls. With the internal player focused and menus closed, use these shortcuts.
+
+| Keys | Action |
+| --- | --- |
+| Space · M | Pause or resume · Mute |
+| ← / → · ↑ / ↓ | Seek 10 seconds · Adjust volume |
+| F or F11 · Esc | Toggle fullscreen · Dismiss the current panel or leave fullscreen |
+| S · A · T · V | Sources · Audio · Subtitles · Speed |
+| E · P / N | Episodes · Previous or next episode when available |
+| R | Cycle Fit, Fill and Stretch |
+
+External players use their own controls. [More screenshots and troubleshooting](docs/USER_GUIDE.md)
+
+## Updates, privacy and limitations
+
+- **Settings → Check for Updates** checks GitHub Releases. The updater verifies a signed manifest and the matching package size and SHA-256 before installation. Ed25519 authenticates update metadata. The Windows installers do not carry an Authenticode signature.
+- Windows protects a saved TMDB key with current-user DPAPI. Treat backups, logs, provider sessions and extension code as sensitive. Extensions execute with your application privileges. Only install code you trust.
+- Playback progress depends on player integration. Provider results, subtitles and downloads vary. Hardware decoding depends on the system and media. Intermittent 1080p60 frame loss remains under investigation. See [known limitations](docs/releases/v1.1.0.md#known-limitations).
 
 ## Build from source
 
-Use Temurin JDK 17 x64, preferably the exact version pinned in the [release workflow](.github/workflows/release.yml). The Gradle wrapper resolves the locked dependencies.
+Use a 64-bit JDK 17 and the checked-in Gradle wrapper. From the repository root in PowerShell, run the desktop verification task.
 
-```sh
-./gradlew :desktopApp:run
-./gradlew verifyDesktop
+```powershell
+.\gradlew.bat --no-daemon --no-build-cache --no-configuration-cache verifyDesktop
 ```
 
-On Windows, use `gradlew.bat` from PowerShell. Building the Windows bridge uses Windows PowerShell 5.1, the x64 .NET Framework C# compiler and the pinned WebView2 SDK. MSI assembly also requires WiX 3. The [Desktop CI](.github/workflows/desktop-independent.yml) and [release workflow](.github/workflows/release.yml) show the build and packaging commands.
+The development image is under `build/windows/desktopApp/compose/binaries/main/app/CloudStream`. Keep development data separate from your normal profile. The installer and integrated native player require additional packaging inputs. See the [build and packaging overview](docs/ARCHITECTURE.md#build-and-packaging).
 
-To verify the provider SDK, run `bash tools/provider-sdk/verify-stage.sh EMPTY_OUTPUT_DIR` with a fresh output directory. See the [SDK workflow](.github/workflows/provider-sdk-stage-a.yml) for build and distribution steps.
+Kotlin and Compose Desktop provide the interface. `:shared` coordinates playback, downloads and library state. `:library` provides the JVM extension API, networking and browser sessions. [How the components work together](docs/ARCHITECTURE.md)
 
 ## Contribute
 
-Open an [issue](https://github.com/snk-016/cloudstream-desktop/issues/new/choose) with the app version, operating system, reproduction steps and expected result. Keep credentials, cookies and personal data out of screenshots and logs. For security issues, follow the [private reporting instructions](SECURITY.md).
+[Report a desktop bug or suggest a feature](https://github.com/snk-016/cloudstream-desktop/issues/new/choose). Include the app version, Windows build, installation type, player, reproduction steps and expected versus actual behavior. Remove personal paths, keys, cookies and media URLs. Send provider-specific issues to the extension maintainer. Never post credentials or sensitive security details publicly.
 
-For code changes, open a focused pull request and run `verifyDesktop` on the affected platform. Keep application changes independent of provider packages and repository URLs.
+Discuss substantial changes before coding. Keep pull requests focused and include tests or clear Windows reproduction steps. Leave provider packages, local profiles and build outputs out of submissions.
 
 ## Credits and license
 
-CloudStream Desktop builds on the work of the [original CloudStream project](https://github.com/recloudstream/cloudstream) and its [contributors](https://github.com/recloudstream/cloudstream/graphs/contributors). This repository is maintained independently and uses the original project name and artwork to identify its origin.
+Licensed under [GNU GPL v3 only](LICENSE). Original code, APIs and artwork are credited to [recloudstream/cloudstream and its contributors](https://github.com/recloudstream/cloudstream/graphs/contributors). The integrated player adapts work from [errorcode26/cloudstream-desktop-unofficial](https://github.com/errorcode26/cloudstream-desktop-unofficial/tree/5892a1ac6acb0469fdd6be64c4a5631090905e18). Thanks to the mpv, FFmpeg, MediaMP, Kotlin, Compose and OpenJDK communities.
 
-The application is distributed under the [GNU General Public License version 3](LICENSE). See the [third-party notices](THIRD_PARTY_NOTICES.md) and source headers for other applicable terms.
+See [third-party notices](THIRD_PARTY_NOTICES.md), [player credits](tools/release/PLAYER-NOTICES.md) and [corresponding source](docs/ARCHITECTURE.md#source-and-licenses). Catalog artwork belongs to its respective rights holders. This product uses the TMDB API but is not endorsed or certified by TMDB.

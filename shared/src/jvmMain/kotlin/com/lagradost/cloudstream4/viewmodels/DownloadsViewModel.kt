@@ -468,6 +468,10 @@ class DownloadsViewModel(
     // UI Actions
     // --------------------------------------------------------------------------------------
 
+    fun previewRescan() = queueManager.previewRescan()
+    fun importRescan(preview: List<com.lagradost.cloudstream4.downloader.RecoveredVideo>) =
+        queueManager.importRescan(preview)
+
     fun pause(id: String): Boolean = queueManager.pause(id)
 
     fun resume(id: String): Boolean = queueManager.resume(id)

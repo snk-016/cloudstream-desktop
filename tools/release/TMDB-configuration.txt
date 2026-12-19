@@ -1,0 +1,16 @@
+CloudStream Desktop 1.1.0 — optional TMDB catalog
+
+Open Settings → TMDB to get a personal v3 API key, test it and save it.
+Save validates the key before replacing an existing configuration. Windows
+uses current-user DPAPI and Linux uses Secret Service through secret-tool.
+If secure storage is unavailable, a session-only key expires on exit.
+
+A saved key takes priority over CLOUDSTREAM_TMDB_API_KEY. Removing the
+saved key restores this fallback if present. To disable TMDB entirely,
+also remove the variable and restart from an updated environment.
+
+Keep keys out of screenshots, logs, archives and source control. No key
+or streaming provider is bundled. TMDB supplies discovery and metadata.
+Playback requires a compatible provider or local media.
+
+This product uses the TMDB API but is not endorsed or certified by TMDB.

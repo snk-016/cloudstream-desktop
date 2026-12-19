@@ -34,7 +34,6 @@ class NativeSessionCookieHandoffTest {
     @Test
     fun bridgePublishesScopedEntriesAndRetainsMetadata() {
         val jar = CookieManager.getInstance()
-        jar.removeAllCookies(null)
         try {
             val session = assertNotNull(WindowsWebViewSessionResolver.acceptNativeSession(host, snapshot()))
             assertEquals(2, session.cookieEntries.size)

@@ -1,10 +1,5 @@
 package com.lagradost.cloudstream4
 
-import com.lagradost.cloudstream4.ui.providersettings.LocalProviderSettingsRepository
-import com.lagradost.cloudstream4.ui.providersettings.LocalProviderSettingsChanges
-import com.lagradost.cloudstream4.ui.providersettings.rememberProviderSettingsChanges
-import com.lagradost.cloudstream3.network.installDesktopSessionCookies
-import com.lagradost.cloudstream4.images.desktopImageLoader
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -42,6 +37,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
@@ -66,7 +62,6 @@ import androidx.compose.ui.window.WindowPlacement
 import androidx.compose.ui.window.WindowPosition
 import androidx.compose.ui.window.application
 import androidx.compose.ui.window.rememberWindowState
-import com.lagradost.cloudstream3.SearchResponse
 import com.lagradost.cloudstream3.network.DesktopNewPipe
 import com.lagradost.cloudstream4.compose.LocalFocusOutlineDefault
 import com.lagradost.cloudstream4.generated.resources.Res
@@ -76,7 +71,10 @@ import com.lagradost.cloudstream4.downloader.DesktopDownloadFileService
 import com.lagradost.cloudstream4.downloader.DesktopDownloadQueueManager
 import com.lagradost.cloudstream4.library.DesktopLibraryManager
 import com.lagradost.cloudstream4.navigation.DesktopNavTab
-import com.lagradost.cloudstream4.navigation.ScreenStack
+import com.lagradost.cloudstream4.player.localMedia
+import com.lagradost.cloudstream4.player.MediaItem
+import com.lagradost.cloudstream3.utils.ExtractorLinkType
+import com.lagradost.cloudstream4.ui.player.windows.WindowsPlayback
 import com.lagradost.cloudstream4.player.ExternalPlayerLaunchResult
 import com.lagradost.cloudstream4.player.ExternalPlayerManager
 import com.lagradost.cloudstream4.plugins.DesktopRepositoryManager
@@ -93,6 +91,7 @@ import com.lagradost.cloudstream4.ui.library.LibraryScreen
 import com.lagradost.cloudstream4.ui.result.ResultDetailsScreen
 import com.lagradost.cloudstream4.ui.search.SearchScreen
 import com.lagradost.cloudstream4.ui.settings.SettingsScreen
+import com.lagradost.cloudstream4.update.*
 import com.lagradost.cloudstream4.ui.theme.CsColors
 import com.lagradost.cloudstream4.ui.theme.CsDimens
 import com.lagradost.cloudstream4.ui.theme.LocalPrimaryColor
@@ -101,7 +100,6 @@ import com.lagradost.cloudstream4.viewmodels.ExtensionsAction
 import com.lagradost.cloudstream4.viewmodels.ExtensionsViewModel2
 import com.lagradost.cloudstream4.viewmodels.HomeViewModel
 import com.lagradost.cloudstream4.viewmodels.LibraryViewModel
-import com.lagradost.cloudstream4.viewmodels.ResultViewModel
 import com.lagradost.cloudstream4.viewmodels.SearchViewModel
 import com.lagradost.cloudstream4.window.DesktopSavedWindowState
 import com.lagradost.cloudstream4.window.DesktopShutdownCoordinator
@@ -113,6 +111,7 @@ import org.jetbrains.compose.resources.painterResource
 import java.io.File
 
 fun main() {
+    if (runUpdateHelper()) return
     // JDK HTTP server limits apply before accepting requests, including incomplete headers.
     System.setProperty("jdk.httpserver.maxConnections", "32")
     System.setProperty("sun.net.httpserver.maxReqHeaderSize", "16384")
@@ -144,7 +143,7 @@ fun main() {
         "Accept-Language" to "en-US,en;q=0.5"
     )
     com.lagradost.cloudstream3.app.baseClient = com.lagradost.cloudstream3.app.baseClient.newBuilder()
-        .installDesktopSessionCookies()
+        .addInterceptor(com.lagradost.cloudstream3.network.CloudflareKiller())
         .connectTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
         .readTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
         .followRedirects(true)
@@ -176,8 +175,6 @@ fun main() {
         }
     }
 
-    coil3.SingletonImageLoader.setSafe(::desktopImageLoader)
-
     application {
         // Persistent storage engine
         val settingsFile = File(PlatformPaths.configDir, "settings.json")
@@ -186,7 +183,6 @@ fun main() {
 
         // Repository manager & ViewModels
         val repoManager = remember { DesktopRepositoryManager() }
-        val providerSettingsChanges = rememberProviderSettingsChanges()
         val extensionsViewModel = remember {
             ExtensionsViewModel2(
                 settings = appSettings,
@@ -197,18 +193,22 @@ fun main() {
         }
         val homeViewModel = remember { HomeViewModel(settings = appSettings) }
         val searchHistoryManager = remember { DesktopSearchHistoryManager() }
-        val verificationPolicy = remember {
-            com.lagradost.cloudstream4.verification.VerificationOriginPolicy(
-                System.getProperty("cloudstream.acceptance.verificationOrigin")
-            )
+        val searchViewModel = remember { SearchViewModel(historyProvider = searchHistoryManager) }
+        val tmdb = repoManager.tmdbAccess
+        var openTmdb by remember { mutableStateOf(false) }
+        val tmdbSource by tmdb.source.collectAsState()
+        LaunchedEffect(tmdb) {
+            tmdb.restore()
+            tmdb.revision.collect { revision ->
+                val selected = searchViewModel.state.selectedApi
+                val previous = homeViewModel.state.currentApi
+                repoManager.registerBuiltinProviders()
+                if (revision > 0 && previous === homeViewModel.state.currentApi && previous?.name == "TMDB")
+                    homeViewModel.refreshApisAndLoad(forceReload = true)
+                if (selected === searchViewModel.state.selectedApi && searchViewModel.state.query.isNotBlank())
+                    searchViewModel.executeSearch(force = true, recordHistory = false)
+            }
         }
-        val verificationController = remember {
-            com.lagradost.cloudstream4.verification.WindowsVerificationController(verificationPolicy)
-        }
-        val searchViewModel = remember {
-            SearchViewModel(historyProvider = searchHistoryManager, verificationController = verificationController, originPolicy = verificationPolicy)
-        }
-        val resultViewModel = remember { ResultViewModel() }
         val downloadFileService = remember { DesktopDownloadFileService() }
         val downloadDirectoryManager = remember {
             DesktopDownloadDirectoryManager(
@@ -245,7 +245,8 @@ fun main() {
             mutableStateOf(if (savedWindowState.isMaximized) WindowPlacement.Maximized else WindowPlacement.Floating)
         }
 
-        val screenStack = remember { ScreenStack() }
+        val savedScreens = rememberSaveableStateHolder()
+        val screenStack = remember { DetailNavigation(savedScreens) }
         val currentTab = screenStack.currentTab
         val selectedMedia = screenStack.currentMedia
 
@@ -291,8 +292,7 @@ fun main() {
                 try {
                     homeViewModel.dispose()
                     searchViewModel.dispose()
-                    verificationController.close()
-                    resultViewModel.dispose()
+                    screenStack.dispose()
                 } catch (_: Throwable) {}
             }
             DesktopShutdownCoordinator.registerHook("ExternalPlayer") {
@@ -301,8 +301,9 @@ fun main() {
             onDispose {}
         }
 
-        Window(
-            onCloseRequest = {
+        var internalRequest by remember { mutableStateOf<Pair<MediaItem, ExtractorLinkType?>?>(null) }
+        var closing by remember { mutableStateOf(false) }
+        val finishApp: () -> Unit = {
                 DesktopShutdownCoordinator.initiateShutdown("WindowClose")
 
                 // Brief 1000ms watchdog ensures clean JVM termination if any daemon/non-daemon thread lingers
@@ -316,12 +317,33 @@ fun main() {
                 watchdog.start()
 
                 exitApplication()
+        }
+        LaunchedEffect(closing, internalRequest == null) {
+            if (closing && internalRequest == null) finishApp()
+        }
+        fun navigateBack() {
+            if (internalRequest != null || closing) return
+            if (screenStack.currentMedia == null && windowState.placement == WindowPlacement.Fullscreen) {
+                windowState.placement = if (previousPlacement == WindowPlacement.Fullscreen)
+                    WindowPlacement.Maximized else previousPlacement
+            } else {
+                screenStack.back()
+            }
+        }
+        Window(
+            onCloseRequest = {
+                if (internalRequest != null) closing = true else if (!closing) finishApp()
             },
         state = windowState,
         title = "CloudStream",
         icon = painterResource(Res.drawable.default_icon),
+        onPreviewKeyEvent = { event ->
+            // Focus traversal can consume Alt+Left before it reaches the window.
+            event.key == Key.DirectionLeft && event.handleDesktopBack(::navigateBack)
+        },
         onKeyEvent = { keyEvent ->
-            if (keyEvent.type == KeyEventType.KeyDown) {
+            if (keyEvent.handleDesktopBack(::navigateBack)) true
+            else if (keyEvent.type == KeyEventType.KeyDown) {
                 when (keyEvent.key) {
                     Key.F11 -> {
                         // Desktop F11 Fullscreen Toggle
@@ -341,36 +363,9 @@ fun main() {
                         }
                         true
                     }
-                    Key.Escape -> {
-                        // Natural Windows & Leanback TV Back Navigation
-                        if (selectedMedia != null) {
-                            val popped = screenStack.pop()
-                            if (popped) {
-                                screenStack.currentMedia?.let { previousMedia ->
-                                    resultViewModel.load(previousMedia)
-                                }
-                            }
-                            true
-                        } else if (windowState.placement == WindowPlacement.Fullscreen) {
-                            windowState.placement = if (previousPlacement == WindowPlacement.Fullscreen) {
-                                WindowPlacement.Maximized
-                            } else {
-                                previousPlacement
-                            }
-                            true
-                        } else {
-                            val popped = screenStack.pop()
-                            if (popped) {
-                                screenStack.currentMedia?.let { previousMedia ->
-                                    resultViewModel.load(previousMedia)
-                                }
-                            }
-                            true
-                        }
-                    }
                     else -> false
                 }
-            } else if (keyEvent.type == KeyEventType.KeyUp && (keyEvent.key == Key.Escape || keyEvent.key == Key.F11)) {
+            } else if (keyEvent.type == KeyEventType.KeyUp && keyEvent.key == Key.F11) {
                 true
             } else {
                 false
@@ -378,17 +373,12 @@ fun main() {
         }
     ) {
         // AWT Global Mouse Back Button Listener (catches Button 4 / XButton1 everywhere in the window)
-        DisposableEffect(screenStack) {
+        DisposableEffect(screenStack, previousPlacement) {
             val mouseListener = java.awt.event.AWTEventListener { event ->
                 if (event is java.awt.event.MouseEvent && event.id == java.awt.event.MouseEvent.MOUSE_RELEASED) {
-                    if (event.button == 4) { // XButton1 / Mouse Back
-                        val popped = screenStack.pop()
-                        if (popped) {
-                            screenStack.currentMedia?.let { previousMedia ->
-                                resultViewModel.load(previousMedia)
-                            }
-                        }
-                    }
+                    if (event.button == 4 && window.isActive &&
+                        javax.swing.SwingUtilities.getWindowAncestor(event.component) === window
+                    ) navigateBack()
                 }
             }
             java.awt.Toolkit.getDefaultToolkit().addAWTEventListener(
@@ -415,12 +405,82 @@ fun main() {
         CloudStreamTheme(mode = CloudStreamThemeMode.Dark) {
             CompositionLocalProvider(
                 LocalPrimaryColor provides primaryAccentColor,
-                LocalFocusOutlineDefault provides false,
-                LocalProviderSettingsRepository provides repoManager,
-                LocalProviderSettingsChanges provides providerSettingsChanges,
+                LocalFocusOutlineDefault provides false
             ) {
                 val coroutineScope = rememberCoroutineScope()
+                val updates = remember { UpdateController(coroutineScope) }
+                DisposableEffect(updates) { onDispose { updates.cancel() } }
+                LaunchedEffect(updates) {
+                    // Wait until composition has delivered the initial frame.
+                    androidx.compose.runtime.withFrameNanos { }
+                    reportHealthy()
+                    if (System.getenv("CLOUDSTREAM_UPDATE_FAILED") == "1") {
+                        updates.status = "Installation failed. The previous version has reopened."
+                        updates.failed = true
+                        updates.visible = true
+                    } else {
+                        delay(3000)
+                        if (!updates.visible && !updates.checked) updates.check(false)
+                    }
+                }
+                if (!closing && internalRequest == null) {
+                    UpdateDialog(updates, idle = {
+                        internalRequest == null && externalPlayerManager.currentProcess?.isAlive != true &&
+                            downloadQueueManager.queueState.value.items.none { it.state.isPausable }
+                    }, locations = {
+                        listOf(PlatformPaths.appDir, PlatformPaths.configDir, PlatformPaths.pluginsDir,
+                            PlatformPaths.cacheDir, downloadDirectoryManager.state.value.activeFolder) +
+                            downloadQueueManager.queueState.value.items.flatMap { listOf(File(it.destinationFilePath), File(it.partFilePath)) }
+                    }, close = { closing = true })
+                }
                 var lastStatusMessage by remember { mutableStateOf<String?>(null) }
+
+                fun play(item: MediaItem, format: ExtractorLinkType?, local: File? = null, testing: Boolean = false) {
+                    if (closing || internalRequest != null) return
+                    if (externalPlayerManager.config.value.useInternal) {
+                        internalRequest = item to format
+                    } else coroutineScope.launch {
+                        val result = if (local == null) externalPlayerManager.launch(item, format)
+                            else externalPlayerManager.launchLocalFile(local, item.title, item.mediaId, item.episodeKey, item.apiName)
+                        if (testing && result is ExternalPlayerLaunchResult.Success &&
+                            externalPlayerManager.isIpcSupported(result.playerType)) {
+                            val session = externalPlayerManager.currentSessionId
+                            val process = externalPlayerManager.currentProcess
+                            var previous = 0L
+                            lastStatusMessage = "Checking ${result.playerType.displayName} playback…"
+                            repeat(20) {
+                                delay(500)
+                                if (session != externalPlayerManager.currentSessionId) return@launch
+                                val position = externalPlayerManager.currentIpcProgress.value?.toPositionMillis()
+                                if (process?.isAlive == true && position != null) {
+                                    if (previous > 0 && position > previous) {
+                                        lastStatusMessage = "Playback confirmed in ${result.playerType.displayName}"
+                                        return@launch
+                                    }
+                                    previous = position
+                                }
+                            }
+                            lastStatusMessage = "Playback could not be confirmed"
+                            return@launch
+                        }
+                        lastStatusMessage = when (result) {
+                            is ExternalPlayerLaunchResult.Success -> if (testing)
+                                "Playback unverified · check ${result.playerType.displayName}"
+                            else "Opened ${result.playerType.displayName}"
+                            is ExternalPlayerLaunchResult.Error -> result.message
+                        }
+                    }
+                }
+
+                internalRequest?.let { request ->
+                    WindowsPlayback(window, externalPlayerManager, request.first, request.second, closing,
+                        screenStack.model.state, downloadQueueManager.queueState.value.items, libraryManager, persistentStore) { error ->
+                        internalRequest = null
+                        lastStatusMessage = error
+                        window.requestFocus()
+                        window.contentPane.requestFocusInWindow()
+                    }
+                }
 
                 // Transient status message timeout: auto-dismiss after ~4 seconds
                 LaunchedEffect(lastStatusMessage) {
@@ -443,6 +503,7 @@ fun main() {
                         TvNavigationRail(
                             currentTab = currentTab,
                             onTabSelected = { tab ->
+                                openTmdb = false
                                 screenStack.switchTab(tab)
                                 if (tab == DesktopNavTab.SEARCH) {
                                     searchViewModel.refreshApis()
@@ -467,101 +528,81 @@ fun main() {
                                 .weight(1f)
                                 .fillMaxHeight()
                         ) {
-                            if (selectedMedia != null) {
-                                ResultDetailsScreen(
-                                    viewModel = resultViewModel,
-                                    queueManager = downloadQueueManager,
-                                    libraryManager = libraryManager,
-                                    onBack = {
-                                        val popped = screenStack.pop()
-                                        if (popped) {
-                                            screenStack.currentMedia?.let { previousMedia ->
-                                                resultViewModel.load(previousMedia)
-                                            }
-                                        }
-                                    },
-                                    onSelectMedia = { recMedia ->
-                                        screenStack.pushMedia(recMedia)
-                                        resultViewModel.load(recMedia)
-                                    },
-                                    onLaunchPlayer = { mediaItem, format ->
-                                        coroutineScope.launch {
-                                            val result = externalPlayerManager.launch(mediaItem, format)
-                                            lastStatusMessage = when (result) {
-                                                is ExternalPlayerLaunchResult.Success ->
-                                                    "Streaming '${mediaItem.title}' in ${result.playerType.displayName}"
-                                                is ExternalPlayerLaunchResult.Error -> result.message
-                                            }
-                                        }
-                                    },
-                                    onLaunchLocalFile = { file, title ->
-                                        coroutineScope.launch {
-                                            val result = externalPlayerManager.launchLocalFile(file, title)
-                                            lastStatusMessage = "Playing '$title' offline in ${externalPlayerManager.config.value.playerType.displayName}"
-                                        }
-                                    },
-                                    onStatusMessage = { message ->
-                                        lastStatusMessage = message
-                                    }
-                                )
-                            } else {
-                                when (currentTab) {
-                                    DesktopNavTab.HOME -> HomeScreen(
-                                        viewModel = homeViewModel,
+                            screenStack.Content {
+                                if (selectedMedia != null) {
+                                    ResultDetailsScreen(
+                                        internalPlayback = externalPlayerManager.config.collectAsState().value.useInternal,
+                                        viewModel = screenStack.model,
+                                        queueManager = downloadQueueManager,
                                         libraryManager = libraryManager,
-                                        onSelectMedia = { media ->
-                                            screenStack.pushMedia(media)
-                                            resultViewModel.load(media)
+                                        onBack = ::navigateBack,
+                                        onSelectMedia = screenStack::open,
+                                        navigation = screenStack,
+                                        onLaunchPlayer = { item, format -> play(item, format) },
+                                        onLaunchLocalFile = { file, title, metadata ->
+                                            play(metadata.localMedia(file).copy(title = title), null, file)
                                         },
-                                        onQuickSearch = {
-                                            screenStack.switchTab(DesktopNavTab.SEARCH)
-                                        },
-                                        onOpenExtensions = {
-                                            screenStack.switchTab(DesktopNavTab.EXTENSIONS)
+                                        onStatusMessage = { message ->
+                                            lastStatusMessage = message
                                         }
                                     )
-                                    DesktopNavTab.SEARCH -> SearchScreen(
-                                        viewModel = searchViewModel,
-                                        onSelectMedia = { media ->
-                                            screenStack.pushMedia(media)
-                                            resultViewModel.load(media)
-                                        }
-                                    )
-                                    DesktopNavTab.LIBRARY -> LibraryScreen(
-                                        viewModel = libraryViewModel,
-                                        onSelectMedia = { media ->
-                                            screenStack.pushMedia(media)
-                                            resultViewModel.load(media)
-                                        }
-                                    )
-                                    DesktopNavTab.DOWNLOADS -> DownloadsScreen(
-                                        viewModel = downloadsViewModel,
-                                        onPlayCompleted = { item ->
-                                            coroutineScope.launch {
-                                                val file = File(item.destinationPath)
-                                                if (file.exists()) {
-                                                    val epKey = DesktopLibraryManager.generateEpisodeKey(item.season, item.episode, null)
-                                                    val result = externalPlayerManager.launchLocalFile(
-                                                        file = file,
-                                                        title = item.title,
-                                                        mediaId = item.id,
-                                                        episodeKey = epKey
-                                                    )
-                                                    lastStatusMessage = "Playing '${item.title}' offline in ${externalPlayerManager.config.value.playerType.displayName}"
-                                                } else {
-                                                    lastStatusMessage = "Media file not found on disk: ${file.name}"
+                                } else {
+                                    when (currentTab) {
+                                        DesktopNavTab.HOME -> HomeScreen(
+                                            viewModel = homeViewModel,
+                                            configureTmdb = if (tmdbSource == com.lagradost.cloudstream3.network.TmdbSource.NONE) ({
+                                                openTmdb = true
+                                                screenStack.switchTab(DesktopNavTab.SETTINGS)
+                                            }) else null,
+                                            libraryManager = libraryManager,
+                                            onSelectMedia = screenStack::open,
+                                            onQuickSearch = {
+                                                searchViewModel.selectApi(homeViewModel.state.currentApi)
+                                                screenStack.switchTab(DesktopNavTab.SEARCH)
+                                            },
+                                            onOpenExtensions = {
+                                                screenStack.switchTab(DesktopNavTab.EXTENSIONS)
+                                            }
+                                        )
+                                        DesktopNavTab.SEARCH -> SearchScreen(
+                                            viewModel = searchViewModel,
+                                            onSelectMedia = screenStack::open
+                                        )
+                                        DesktopNavTab.LIBRARY -> LibraryScreen(
+                                            viewModel = libraryViewModel,
+                                            onSelectMedia = screenStack::open
+                                        )
+                                        DesktopNavTab.DOWNLOADS -> DownloadsScreen(
+                                            viewModel = downloadsViewModel,
+                                            onPlayCompleted = { item ->
+                                                coroutineScope.launch {
+                                                    val file = File(item.destinationPath)
+                                                    if (file.exists()) {
+                                                        val metadata = downloadQueueManager.queueState.value.items
+                                                            .firstOrNull { it.id == item.id }?.metadata
+                                                        if (metadata != null) play(metadata.localMedia(file), null, file)
+                                                        else lastStatusMessage = "Download record unavailable"
+                                                    } else {
+                                                        lastStatusMessage = "Media file not found on disk: ${file.name}"
+                                                    }
                                                 }
                                             }
-                                        }
-                                    )
-                                    DesktopNavTab.EXTENSIONS -> ExtensionsScreen(
-                                        viewModel = extensionsViewModel
-                                    )
-                                    DesktopNavTab.SETTINGS -> SettingsScreen(
-                                        externalPlayerManager = externalPlayerManager,
-                                        downloadDirectoryManager = downloadDirectoryManager,
-                                        appSettings = appSettings
-                                    )
+                                        )
+                                        DesktopNavTab.EXTENSIONS -> ExtensionsScreen(
+                                            viewModel = extensionsViewModel
+                                        )
+                                        DesktopNavTab.SETTINGS -> SettingsScreen(
+                                            tmdb = tmdb,
+                                            openTmdb = openTmdb,
+                                            testPlayback = { file ->
+                                                play(MediaItem(url = file.absolutePath, title = "Player check"), null, file, testing = true)
+                                            },
+                                            checkUpdates = { updates.check(true) },
+                                            externalPlayerManager = externalPlayerManager,
+                                            downloadDirectoryManager = downloadDirectoryManager,
+                                            appSettings = appSettings
+                                        )
+                                    }
                                 }
                             }
 
@@ -717,7 +758,7 @@ private fun TvNavigationRail(
                         .padding(horizontal = 8.dp, vertical = 4.dp)
                 ) {
                     Text(
-                        text = "Player: ${playerConfig.playerType.displayName}",
+                        text = "Player: ${playerConfig.playbackLabel}",
                         color = Color.White,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Medium
@@ -737,7 +778,7 @@ private fun TvNavigationRail(
                 contentAlignment = Alignment.Center
             ) {
                 Text(
-                    text = playerConfig.playerType.displayName.take(3).uppercase(),
+                    text = playerConfig.playbackLabel.take(3).uppercase(),
                     fontSize = 10.sp,
                     fontWeight = FontWeight.Bold,
                     color = CsColors.colorPrimary

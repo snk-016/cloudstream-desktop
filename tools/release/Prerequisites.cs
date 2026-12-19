@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Adapted from snk-016/cloudstream-desktop v1.0.0 for embedded MSI verification.
 using Microsoft.Win32;
 using System;
 using System.Collections.Generic;
@@ -14,16 +16,15 @@ internal static class Prerequisites
     private const string RuntimeId = "{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}";
     private const string WebViewPage = "https://developer.microsoft.com/microsoft-edge/webview2/";
     private const string FrameworkPage = "https://dotnet.microsoft.com/download/dotnet-framework";
-    private const string VisualCppPage = "https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist";
-    private static readonly Version MinimumVisualCpp = new Version(14, 40, 33810, 0);
+    private const string VcPage = "https://aka.ms/vc14/vc_redist.x64.exe";
+    private static readonly Version MinimumVc = new Version(14, 40, 33810, 0);
     private const string WindowsPage = "https://www.microsoft.com/software-download/windows11";
     private static readonly string SystemDirectory = Environment.GetFolderPath(Environment.SpecialFolder.System);
-    private static readonly string ApplicationDirectory = AppDomain.CurrentDomain.BaseDirectory;
+
 
     private sealed class Status
     {
         internal readonly bool Supported, VisualCpp, WebView, Framework, MpvNet, Mpv, Vlc;
-        internal bool CanLaunch { get { return Supported && VisualCpp; } }
         internal Status(bool supported, bool visualCpp, bool webView, bool framework, bool mpvNet, bool mpv, bool vlc)
         {
             Supported = supported; VisualCpp = visualCpp; WebView = webView; Framework = framework;
@@ -34,10 +35,11 @@ internal static class Prerequisites
         {
             return new[] {
                 "Windows 10 build 19044 or later, x64 | " + (Supported ? "Installed" : "Unsupported") + " | Required",
-                "Java 17 | Bundled | No separate installation",
-                "Microsoft Visual C++ v14 Redistributable x64 | " + State(VisualCpp) + " | Required for Java and graphics",
-                "Universal CRT | " + (Supported ? "Windows system component" : "Unsupported Windows version"),
-                "WebView2 Evergreen Runtime | " + State(WebView) + " | Optional for browser verification",
+                "Java 17 | Bundled | Universal CRT supplied by Windows",
+                "Microsoft Visual C++ x64 " + MinimumVc + " or later | " +
+                    (VisualCpp ? "Installed" : "Missing or outdated") + " | Required",
+                "Download from Microsoft | " + VcPage,
+                "WebView2 Evergreen Runtime | " + State(WebView) + " | Required for internal playback and browser verification",
                 ".NET Framework 4.6.2 or later | " + State(Framework) + " | Optional for the WebView2 bridge",
                 "mpv.net | " + State(MpvNet) + " | Optional media player",
                 "mpv | " + State(Mpv) + " | Optional media player",
@@ -61,6 +63,22 @@ internal static class Prerequisites
         return Version.TryParse(value as string, out version) && version > new Version(0, 0, 0, 0);
     }
 
+    private static bool HasVisualCpp()
+    {
+        const string key = @"SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64";
+        var version = RegistryValue(RegistryHive.LocalMachine, RegistryView.Registry64, key, "Version") as string;
+        Version installed;
+        if (!Equals(RegistryValue(RegistryHive.LocalMachine, RegistryView.Registry64, key, "Installed"), 1) ||
+            version == null || !Version.TryParse(version.TrimStart('v', 'V'), out installed) ||
+            installed < MinimumVc || !File.Exists(Path.Combine(SystemDirectory, "ucrtbase.dll"))) return false;
+        return new[] { "msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll" }.All(name => {
+            var path = Path.Combine(SystemDirectory, name);
+            if (!File.Exists(path)) return false;
+            var info = FileVersionInfo.GetVersionInfo(path);
+            return new Version(info.FileMajorPart, info.FileMinorPart, info.FileBuildPart, info.FilePrivatePart) >= MinimumVc;
+        });
+    }
+
     private static Status Detect()
     {
         const RegistryHive machine = RegistryHive.LocalMachine;
@@ -78,23 +96,8 @@ internal static class Prerequisites
             HasEvergreen(RegistryValue(RegistryHive.CurrentUser, native, webViewKey, "pv"));
         bool framework = Convert.ToInt32(RegistryValue(machine, native,
             @"SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full", "Release")) >= 394802;
-        return new Status(supported, supported && HasVisualCpp(), webView, framework,
+        return new Status(supported, HasVisualCpp(), webView, framework,
             FindPlayer("mpvnet.exe", "mpv.net"), FindPlayer("mpv.exe", "mpv"), FindPlayer("vlc.exe", @"VideoLAN\VLC"));
-    }
-
-    private static bool HasVisualCpp()
-    {
-        if (!File.Exists(Path.Combine(SystemDirectory, "ucrtbase.dll"))) return false;
-        foreach (var name in new[] { "msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll" })
-        {
-            var path = Path.Combine(SystemDirectory, name);
-            if (!File.Exists(path)) return false;
-            var details = FileVersionInfo.GetVersionInfo(path);
-            var version = new Version(details.FileMajorPart, details.FileMinorPart,
-                details.FileBuildPart, details.FilePrivatePart);
-            if (version < MinimumVisualCpp) return false;
-        }
-        return true;
     }
 
     private static bool FindPlayer(string executable, string directory)
@@ -131,39 +134,11 @@ internal static class Prerequisites
             }
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
-            var mode = args.Length == 1 ? args[0] : "";
             var status = Detect();
-            bool setup = mode == "--setup" || (mode == "" && InstallerIdentity.Sha256.Length != 0);
-            string jvmLauncher = Path.Combine(ApplicationDirectory, "CloudStream Desktop JVM.exe");
-            if (!setup && mode == "" && File.Exists(jvmLauncher))
-            {
-                if (!status.CanLaunch && !Show(status, false, Detect)) return 2;
-                using (var app = Process.Start(new ProcessStartInfo(jvmLauncher)
-                    { WorkingDirectory = ApplicationDirectory, UseShellExecute = false }))
-                {
-                    app.WaitForExit();
-                    return app.ExitCode;
-                }
-            }
-            string marker = Path.Combine(Environment.GetEnvironmentVariable("APPDATA") ??
-                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-                "CloudStream", "release-prerequisites-1.0.0");
-            if (mode == "--first-launch" && status.CanLaunch && File.Exists(marker)) return 0;
-            if (mode == "--first-launch" && status.CanLaunch && status.WebView && status.Framework &&
-                (status.MpvNet || status.Mpv || status.Vlc)) return 0;
+            bool setup = typeof(Prerequisites).Assembly.GetManifestResourceNames().Contains("Application.msi");
             if (!Show(status, setup, Detect)) return 2;
-            if (setup) return InstallMsi();
-            if (mode == "--first-launch")
-            {
-                try
-                {
-                    Directory.CreateDirectory(Path.GetDirectoryName(marker));
-                    File.WriteAllText(marker, "Checked");
-                }
-                catch (IOException) {}
-                catch (UnauthorizedAccessException) {}
-            }
-            return 0;
+            if (!setup || args.Contains("--preview")) return 0;
+            return InstallMsi();
         }
         catch (Exception error)
         {
@@ -176,7 +151,7 @@ internal static class Prerequisites
     private static bool Show(Status status, bool setup, Func<Status> recheck)
     {
         using (var dialog = new Form { Text = Product + (setup ? " Setup" : " Prerequisites"),
-            StartPosition = FormStartPosition.CenterScreen, ClientSize = new Size(660, 345),
+            StartPosition = FormStartPosition.CenterScreen, ClientSize = new Size(760, 370),
             FormBorderStyle = FormBorderStyle.FixedDialog, MaximizeBox = false, MinimizeBox = false,
             AutoScaleMode = AutoScaleMode.Dpi })
         {
@@ -185,12 +160,12 @@ internal static class Prerequisites
             layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
             layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            layout.Controls.Add(new Label { AutoSize = true, Text = "System requirements for CloudStream Desktop 1.0.0" });
+            layout.Controls.Add(new Label { AutoSize = true, Text = "System requirements for CloudStream Desktop " + InstallerIdentity.Version });
             var rows = new ListBox { Dock = DockStyle.Fill, IntegralHeight = false };
             layout.Controls.Add(rows);
             var links = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill };
+            AddLink(links, "Visual C++ x64", VcPage);
             AddLink(links, "Windows", WindowsPage);
-            AddLink(links, "Visual C++ x64", VisualCppPage);
             AddLink(links, "WebView2", WebViewPage);
             AddLink(links, ".NET Framework", FrameworkPage);
             AddLink(links, "mpv.net", "https://github.com/mpvnet-player/mpv.net/releases");
@@ -198,13 +173,13 @@ internal static class Prerequisites
             AddLink(links, "VLC", "https://www.videolan.org/vlc/");
             layout.Controls.Add(links);
             var actions = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill, FlowDirection = FlowDirection.RightToLeft };
-            var next = new Button { AutoSize = true, Text = setup ? "Install application" : "Continue", DialogResult = DialogResult.OK };
+            var next = new Button { AutoSize = true, Text = setup ? "Install application" : "Close", DialogResult = DialogResult.OK };
             var cancel = new Button { AutoSize = true, Text = "Cancel", DialogResult = DialogResult.Cancel };
             var refresh = new Button { AutoSize = true, Text = "Recheck" };
             Action<Status> render = value => {
                 rows.Items.Clear();
                 rows.Items.AddRange(value.Describe());
-                next.Enabled = value.CanLaunch;
+                next.Enabled = value.Supported && value.VisualCpp;
             };
             refresh.Click += delegate {
                 try { render(recheck()); }
@@ -234,9 +209,16 @@ internal static class Prerequisites
 
     private static int InstallMsi()
     {
-        var path = Path.Combine(ApplicationDirectory, "CloudStream-Desktop-1.0.0-windows-x64.msi");
-        if (InstallerIdentity.Sha256.Length == 0 || !File.Exists(path))
-            throw new IOException("Place the matching CloudStream Desktop MSI beside Setup.");
+        string path = Path.Combine(Path.GetTempPath(), "CloudStream-" + Guid.NewGuid().ToString("N") + ".msi");
+        using (var stream = typeof(Prerequisites).Assembly.GetManifestResourceStream("Application.msi"))
+        using (var output = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            stream.CopyTo(output);
+        try { return VerifyAndInstall(path); }
+        finally { File.Delete(path); }
+    }
+
+    private static int VerifyAndInstall(string path)
+    {
         using (var msi = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read))
         {
             using (var sha = SHA256.Create())

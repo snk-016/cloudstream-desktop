@@ -108,7 +108,9 @@ data class DesktopLibraryItem(
     val addedAt: Long = 0L,
     val updatedAt: Long = 0L,
     val watchedEpisodes: Map<String, Long> = emptyMap(), // Episode key (e.g. "s1e1") -> timestamp
-    val progress: DesktopPlaybackProgress? = null // Authentic playback progress if recorded (null if unknown)
+    val progress: DesktopPlaybackProgress? = null,
+    val episodeProgress: Map<String, DesktopPlaybackProgress> = emptyMap(),
+    val lastEpisodeKey: String? = null,
 ) {
     fun isEpisodeWatched(episodeKey: String): Boolean = watchedEpisodes.containsKey(episodeKey)
     fun watchedEpisodeCount(): Int = watchedEpisodes.size

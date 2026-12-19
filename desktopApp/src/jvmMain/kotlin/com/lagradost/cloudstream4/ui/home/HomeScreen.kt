@@ -1,10 +1,8 @@
 package com.lagradost.cloudstream4.ui.home
 
-import com.lagradost.cloudstream4.ui.providersettings.ProviderSettingsButton
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -30,7 +28,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.layout.LazyLayoutCacheWindow
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -48,6 +45,7 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -58,15 +56,12 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil3.compose.AsyncImage
-import com.lagradost.cloudstream4.images.providerImage
 import com.lagradost.cloudstream3.MainAPI
 import com.lagradost.cloudstream3.SearchResponse
 import com.lagradost.cloudstream4.library.DesktopLibraryItem
@@ -98,7 +93,6 @@ import kotlinx.coroutines.launch
  * - Preserved compact Desktop provider selection dropdown.
  * - Added independent left/right carousel navigation arrow controls for every content row.
  */
-@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun HomeScreen(
     viewModel: HomeViewModel,
@@ -107,11 +101,9 @@ fun HomeScreen(
     libraryManager: DesktopLibraryManager? = null,
     onQuickSearch: () -> Unit = {},
     onOpenExtensions: () -> Unit = {},
+    configureTmdb: (() -> Unit)? = null,
 ) {
     val state = viewModel.state
-    val currentProviderName = state.currentApi?.name
-    val homeCacheWindow = remember { LazyLayoutCacheWindow(aheadFraction = 0.5f, behindFraction = 0.5f) }
-    val homeListState = rememberLazyListState(cacheWindow = homeCacheWindow)
     var showProviderDialog by remember { mutableStateOf(false) }
 
     // Observe user library state for authentic Continue Watching and Bookmarks
@@ -134,6 +126,10 @@ fun HomeScreen(
             horizontalArrangement = Arrangement.End,
             verticalAlignment = Alignment.CenterVertically
         ) {
+            if (configureTmdb != null && (hasLibraryContent || state.availableApis.isNotEmpty())) {
+                com.lagradost.cloudstream4.ui.components.TvButton("Configure TMDB", configureTmdb)
+                Spacer(Modifier.width(12.dp))
+            }
             // Compact Provider Selector Pill
             Box {
                 val interactionSource = remember { MutableInteractionSource() }
@@ -210,10 +206,12 @@ fun HomeScreen(
                 .fillMaxWidth()
                 .weight(1f)
         ) {
-            if (state.isLoading && state.homeSections.isEmpty() && !state.isNoneSelected) {
+            if (configureTmdb != null && state.availableApis.isEmpty() && !hasLibraryContent) {
+                TvHomeEmptyState(onOpenExtensions, configureTmdb = configureTmdb)
+            } else if (state.isLoading && !hasLibraryContent && state.homeSections.isEmpty() && !state.isNoneSelected) {
                 // TV Shimmer Loading (home_loading_shimmer)
                 TvHomeLoadingShimmer()
-            } else if (state.errorMessage != null && state.homeSections.isEmpty() && !hasLibraryContent && !state.isNoneSelected) {
+            } else if (state.currentApi == null && state.errorMessage != null && state.homeSections.isEmpty() && !hasLibraryContent && !state.isNoneSelected) {
                 // TV Connection Error (home_loading_error)
                 TvHomeLoadingError(
                     error = state.errorMessage,
@@ -226,20 +224,31 @@ fun HomeScreen(
                     onSelectProvider = { showProviderDialog = true },
                     onOpenExtensions = onOpenExtensions
                 )
-            } else if (state.homeSections.isEmpty() && !hasLibraryContent && !state.isNoneSelected) {
+            } else if (state.currentApi == null && state.homeSections.isEmpty() && !hasLibraryContent && !state.isNoneSelected) {
                 // Empty state when no providers or feed are available
                 TvHomeEmptyState(
-                    providerName = currentProviderName,
-                    onReload = { viewModel.refreshApisAndLoad(forceReload = true) },
-                    onQuickSearch = onQuickSearch,
-                    onOpenExtensions = onOpenExtensions,
+                    onOpenExtensions = onOpenExtensions
                 )
             } else {
                 LazyColumn(
-                    state = homeListState,
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(bottom = 36.dp)
                 ) {
+                    if (state.currentApi != null && !state.isNoneSelected && state.homeSections.isEmpty()) {
+                        item(key = "catalog_status") {
+                            Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Text(when {
+                                    state.isLoading -> "Loading catalog…"
+                                    state.errorMessage != null -> "Provider catalog request failed."
+                                    else -> "No catalog sections returned by ${state.currentApi?.name}."
+                                }, color = CsColors.textColor)
+                                if (!state.isLoading) Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                    TvButton("Reload Provider", { viewModel.refreshApisAndLoad(forceReload = true) })
+                                    TvButton("Search", onQuickSearch)
+                                }
+                            }
+                        }
+                    }
                     // 1. TV Hero Banner Carousel (fragment_home_head_tv.xml) - only if NOT None
                     if (!state.isNoneSelected) {
                         val featuredCandidates = state.featuredItems.ifEmpty {
@@ -272,6 +281,7 @@ fun HomeScreen(
                                     item = searchResponse,
                                     onClick = { onSelectMedia(searchResponse) },
                                     cardWidth = CsDimens.posterWidth,
+                                    lastEpisodeKey = libraryItem.lastEpisodeKey,
                                     progressFraction = progressFraction,
                                     centerOverlay = {
                                         // TV Play Underlay (search_item_download_play)
@@ -303,25 +313,6 @@ fun HomeScreen(
 
                     // 4. Dynamic Provider Content Rows (homepage_parent_tv.xml) with independent carousel navigation
                     if (!state.isNoneSelected) {
-                        if (!state.isLoading && state.homeSections.isEmpty() && currentProviderName != null) {
-                            item(key = "provider_feed_status") {
-                                val error = state.errorMessage
-                                if (error == null) {
-                                    TvHomeEmptyState(
-                                        providerName = currentProviderName,
-                                        onReload = { viewModel.refreshApisAndLoad(forceReload = true) },
-                                        onQuickSearch = onQuickSearch,
-                                        onOpenExtensions = onOpenExtensions,
-                                    )
-                                } else {
-                                    TvHomeLoadingError(
-                                        error = error,
-                                        onReload = { viewModel.refreshApisAndLoad(forceReload = true) },
-                                        onOpenExtensions = onOpenExtensions,
-                                    )
-                                }
-                            }
-                        }
                         items(state.homeSections, key = { it.name }) { section ->
                             if (section.list.isNotEmpty()) {
                                 TvHorizontalContentRow(
@@ -501,7 +492,6 @@ internal fun TvCarouselNavButton(
     Box(
         modifier = modifier
             .size(32.dp)
-            .semantics { contentDescription = tooltip }
             .clip(CsDimens.smallShape)
             .background(bgColor)
             .then(
@@ -533,7 +523,7 @@ private fun TvHeroBannerCarousel(
     onDetailsClick: (SearchResponse) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    var currentIndex by remember { mutableStateOf(0) }
+    var currentIndex by rememberSaveable { mutableStateOf(0) }
     val safeIndex = currentIndex.coerceIn(0, (items.size - 1).coerceAtLeast(0))
     val currentItem = items[safeIndex]
 
@@ -571,7 +561,7 @@ private fun TvHeroBannerCarousel(
         val backdropUrl = currentItem.posterUrl
         if (!backdropUrl.isNullOrBlank()) {
             AsyncImage(
-                model = providerImage(backdropUrl, currentItem.apiName, currentItem.posterHeaders),
+                model = backdropUrl,
                 contentDescription = currentItem.name,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier
@@ -744,7 +734,7 @@ private fun TvBookmarkedCategoriesRow(
     onSelectMedia: (SearchResponse) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    var selectedStatus by remember { mutableStateOf(DesktopWatchStatus.WATCHING) }
+    var selectedStatus by rememberSaveable { mutableStateOf(DesktopWatchStatus.WATCHING) }
     val filtered = libraryItems.filter { it.status == selectedStatus }
 
     Column(
@@ -920,10 +910,8 @@ private fun TvHomeLoadingError(
  */
 @Composable
 private fun TvHomeEmptyState(
-    providerName: String?,
-    onReload: () -> Unit,
-    onQuickSearch: () -> Unit,
     onOpenExtensions: () -> Unit,
+    configureTmdb: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     Box(
@@ -937,32 +925,29 @@ private fun TvHomeEmptyState(
             TvIcons.CloudStreamLogo(size = 48.dp)
             Spacer(modifier = Modifier.height(16.dp))
             Text(
-                text = if (providerName == null) "No Content Available" else "$providerName returned no Home titles",
+                text = if (configureTmdb == null) "No Content Available" else "Choose how to browse",
                 fontSize = 20.sp,
                 fontWeight = FontWeight.Bold,
                 color = CsColors.textColor
             )
             Spacer(modifier = Modifier.height(8.dp))
             Text(
-                text = if (providerName == null) "Install extensions or add repositories to populate the CloudStream feed."
-                    else "Try Search or choose another Home provider.",
+                text = if (configureTmdb == null) "Install extensions or add repositories to populate the CloudStream feed."
+                    else "Connect TMDB for discovery or add an extension to browse a provider.",
                 color = CsColors.grayTextColor,
                 fontSize = 14.sp
             )
             Spacer(modifier = Modifier.height(20.dp))
-            if (providerName == null) {
-                TvButton(
-                    text = "Browse Extensions",
-                    isPrimary = true,
-                    icon = { TvIcons.Extensions(size = 14.dp, color = Color.White) },
-                    onClick = onOpenExtensions
-                )
-            } else {
-                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    TvButton(text = "Search", isPrimary = true, onClick = onQuickSearch)
-                    TvButton(text = "Reload Provider", onClick = onReload)
-                }
+            if (configureTmdb != null) {
+                TvButton("Configure TMDB", configureTmdb, isPrimary = true)
+                Spacer(Modifier.height(12.dp))
             }
+            TvButton(
+                text = "Browse Extensions",
+                isPrimary = configureTmdb == null,
+                icon = { TvIcons.Extensions(size = 14.dp, color = Color.White) },
+                onClick = onOpenExtensions
+            )
         }
     }
 }
@@ -1419,8 +1404,6 @@ private fun ProviderRow(
                 Spacer(modifier = Modifier.width(4.dp))
             }
         }
-
-        ProviderSettingsButton(api.sourcePlugin, api.name, api.name)
 
         // Pin toggle button
         IconButton(
